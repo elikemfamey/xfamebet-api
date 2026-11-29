@@ -13,6 +13,8 @@ import { AdminLogService } from '../../services/adminLogService';
 import { AffiliateService } from '../../services/affiliateService';
 import { MoolreApiError, MoolreService } from '../../services/moolreService';
 import flutterwave, { flutterwaveLiveAvailable, flutterwaveTestAvailable, flutterwaveTestMinimum } from './flutterwave';
+import ghanaDeposits from './ghanaDeposits';
+import { ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
 import {
   GLOBAL_PLATFORM_CONTROLS_ID,
   WITHDRAWAL_REQUIREMENT_MIGRATION_REQUIRED,
@@ -31,6 +33,7 @@ const upload = multer({
 
 const router = Router();
 router.use('/flutterwave', flutterwave);
+router.use(ghanaDeposits);
 
 // ---------------------------------------------------------------------------
 /** Minimum amount per individual withdrawal request. */
@@ -38,9 +41,10 @@ const WITHDRAWAL_MIN_AMOUNT: Record<string, number> = { NGN: 5000, GHS: 50, USD:
 
 // ---------------------------------------------------------------------------
 
-const moolreInitSchema = z.object({ amount: z.number().positive().max(100000) });
+const moolreInitSchema = z.object({ amount: ghanaDepositAmount, idempotency_key: ghanaDepositKey });
 const moolreMobileMoneySchema = z.object({
-  amount: z.number().positive().max(100000),
+  amount: ghanaDepositAmount,
+  idempotency_key: ghanaDepositKey,
   network: z.enum(['mtn', 'telecel', 'airteltigo']),
   phone_number: z.string().regex(/^0\d{9}$/, 'Use a 10-digit Ghana phone number beginning with 0'),
   payment_method_id: z.string().uuid(),
@@ -110,8 +114,6 @@ const approveDepositSchema = z.object({
 });
 
 // Paystack is intentionally disabled. Historic records remain visible to admins.
-router.post('/paystack/initialize', authenticate, (_req, res) => sendError(res, 'Paystack is disabled. Use Moolre, bank transfer, or USDT.', 410));
-router.post('/paystack/webhook', (_req, res) => res.status(410).json({ error: 'Paystack is disabled' }));
 
 const MOOLRE_CHANNELS: Record<'mtn' | 'telecel' | 'airteltigo', string> = { mtn: '13', telecel: '6', airteltigo: '7' };
 const MOOLRE_PROVIDERS: Record<'mtn' | 'telecel' | 'airteltigo', 'momo_mtn' | 'momo_telecel' | 'momo_airteltigo'> = {
@@ -140,29 +142,36 @@ async function getEligibleMoolreWallet(userId: string) {
 // POST /payments/moolre/mobile-money -- sends a MoMo approval prompt to the player's phone.
 router.post('/moolre/mobile-money', authenticate, paymentLimiter, validateBody(moolreMobileMoneySchema), asyncHandler(async (req, res) => {
   if (!MoolreService.isConfigured()) return sendError(res, `Moolre is not configured. Missing: ${MoolreService.missingConfiguration().join(', ')}`, 503);
-  const { amount, network, phone_number, payment_method_id } = req.body;
+  const { amount, network, phone_number, payment_method_id, idempotency_key } = req.body as z.infer<typeof moolreMobileMoneySchema>;
   try { await getEligibleMoolreWallet(req.user!.id); }
   catch (err) { return sendError(res, (err as Error).message, 400); }
   try { await selectedMomoMethod(req.user!.id, payment_method_id, phone_number, network); }
   catch (err) { return sendError(res, (err as Error).message, 400); }
-  const reference = `MLR-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const channel = MOOLRE_CHANNELS[network as keyof typeof MOOLRE_CHANNELS];
-  const { error } = await supabase.from('deposit_requests').insert({
-    user_id: req.user!.id, amount, currency: 'GHS', payment_provider: 'moolre', reference, account_number: phone_number,
-    status: 'pending', metadata: { network, channel, payment_method_id, payment_mode: 'mobile_money_prompt' },
+  const channel = MOOLRE_CHANNELS[network];
+  const metadata = { network, channel, payment_method_id, payment_mode: 'mobile_money_prompt' };
+  const prepared = await prepareGhanaDeposit({
+    userId: req.user!.id, provider: 'moolre', amount, key: idempotency_key, accountNumber: phone_number, metadata,
   });
-  if (error) return sendError(res, 'Could not create deposit request', 500);
+  if (prepared.error !== undefined) return sendError(res, prepared.error, 409);
+  const { id, reference, status } = prepared.deposit;
+  if (!prepared.created) {
+    const code = prepared.deposit.metadata?.moolre_code;
+    return sendSuccess(res, { reference, status, code, otp_required: status === 'pending' && code === 'TP14',
+      prompt_sent: status === 'pending' && code === 'TR099' });
+  }
   try {
     const result = await MoolreService.requestMobileMoneyPayment({ amount, reference, phone: phone_number, channel });
-    await supabase.from('deposit_requests').update({ metadata: { network, channel, payment_method_id, payment_mode: 'mobile_money_prompt', moolre_code: result.code } }).eq('reference', reference);
+    await supabase.from('deposit_requests').update({ metadata: { ...metadata, moolre_code: result.code } }).eq('id', id).eq('status', 'pending');
     return sendSuccess(res, {
       reference, code: result.code, otp_required: result.code === 'TP14', prompt_sent: result.code === 'TR099',
       message: result.message ?? (result.code === 'TR099' ? 'Payment prompt sent.' : 'Moolre requires additional verification.'),
     });
   } catch (err) {
-    await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre mobile money request failed' }).eq('reference', reference);
-    if (err instanceof MoolreApiError) return sendError(res, `Moolre rejected the payment request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502);
-    throw err;
+    if (err instanceof MoolreApiError) {
+      await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre mobile money request rejected' }).eq('id', id).eq('status', 'pending');
+      return sendError(res, `Moolre rejected the payment request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502, 'MOOLRE_REJECTED');
+    }
+    return sendSuccess(res, { reference, status: 'pending' }, 202);
   }
 }));
 
@@ -175,6 +184,17 @@ router.post('/moolre/mobile-money/otp', authenticate, paymentLimiter, validateBo
   const metadata = (deposit.metadata ?? {}) as Record<string, string>;
   const channel = metadata.channel;
   if (!channel || !deposit.account_number) return sendError(res, 'Moolre payment details are incomplete', 400);
+  const attempt = new Date().toISOString();
+  if (deposit.ghana_idempotency_key) {
+    if (metadata.moolre_code === 'TR099') return sendSuccess(res, { reference, prompt_sent: true });
+    if (metadata.moolre_code !== 'TP14') return sendError(res, 'Moolre has not requested an OTP for this deposit', 409);
+    const { data: claimed, error } = await supabase.from('deposit_requests').update({ ghana_attempted_at: attempt })
+      .eq('id', deposit.id).eq('status', 'pending').eq('metadata->>moolre_code', 'TP14')
+      .or(`ghana_attempted_at.is.null,ghana_attempted_at.lt.${new Date(Date.now() - 20000).toISOString()}`)
+      .select('id').maybeSingle();
+    if (error) return sendError(res, 'Could not start OTP verification', 500);
+    if (!claimed) return sendError(res, 'OTP verification is already in progress', 409);
+  }
   try {
     let result = await MoolreService.requestMobileMoneyPayment({ amount: deposit.amount, reference, phone: deposit.account_number, channel, otpCode: otp_code });
     // TP14's documented flow requires a fresh payment request after OTP verification.
@@ -183,12 +203,21 @@ router.post('/moolre/mobile-money/otp', authenticate, paymentLimiter, validateBo
     if (result.code !== 'TR099') {
       result = await MoolreService.requestMobileMoneyPayment({ amount: deposit.amount, reference, phone: deposit.account_number, channel });
     }
+    if (deposit.ghana_idempotency_key) {
+      await supabase.from('deposit_requests').update({ metadata: { ...metadata, moolre_code: result.code }, ghana_attempted_at: null })
+        .eq('id', deposit.id).eq('status', 'pending').eq('ghana_attempted_at', attempt);
+    }
     return sendSuccess(res, {
       reference, code: result.code, otp_required: result.code === 'TP14', prompt_sent: result.code === 'TR099',
       message: result.message ?? (result.code === 'TR099' ? 'Payment prompt sent.' : 'Moolre did not yet initiate the payment prompt.'),
     });
   } catch (err) {
-    if (err instanceof MoolreApiError) return sendError(res, `Moolre rejected the OTP${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502);
+    if (err instanceof MoolreApiError) {
+      if (deposit.ghana_idempotency_key) {
+        await supabase.from('deposit_requests').update({ ghana_attempted_at: null }).eq('id', deposit.id).eq('ghana_attempted_at', attempt);
+      }
+      return sendError(res, `Moolre rejected the OTP${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502);
+    }
     throw err;
   }
 }));
@@ -199,11 +228,13 @@ router.post('/moolre/:reference/verify', authenticate, paymentLimiter, asyncHand
     .eq('reference', req.params.reference).eq('user_id', req.user!.id).eq('payment_provider', 'moolre').single();
   if (!deposit) return sendError(res, 'Moolre deposit not found', 404);
   if (deposit.status === 'completed') return sendSuccess(res, { status: 'completed', credited: false });
+  if (deposit.status === 'rejected') return sendSuccess(res, { status: 'rejected', credited: false });
   const result = await MoolreService.verifyAndCredit(deposit);
   if (result && !result.already_completed && result.user_id) {
     await NotificationService.send(result.user_id, 'deposit_approved', 'Deposit Approved', `Your Moolre deposit of GHS ${result.amount} has been credited.`);
     return sendSuccess(res, { status: 'completed', credited: true });
   }
+  if (result?.already_completed) return sendSuccess(res, { status: 'completed', credited: false });
   return sendSuccess(res, { status: 'pending', credited: false, message: 'Payment is still being confirmed by Moolre.' });
 }));
 
@@ -212,30 +243,23 @@ router.post('/moolre/initialize', authenticate, paymentLimiter, validateBody(moo
   if (!MoolreService.isConfigured()) {
     return sendError(res, `Moolre is not configured. Missing: ${MoolreService.missingConfiguration().join(', ')}`, 503);
   }
-  const { amount } = req.body;
-  const [{ data: user }, { data: wallet }] = await Promise.all([
-    supabase.from('users').select('country').eq('id', req.user!.id).single(),
-    supabase.from('wallets').select('currency, currency_locked').eq('user_id', req.user!.id).single(),
-  ]);
-  if (!user || !wallet) return sendError(res, 'User wallet not found', 404);
-  if (user.country !== 'GH') return sendError(res, 'Moolre deposits are currently available to Ghana users only', 403);
-  if (wallet.currency_locked && wallet.currency !== 'GHS') return sendError(res, 'Moolre is available only for GHS wallets', 400);
-
-  const reference = `MLR-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const { error } = await supabase.from('deposit_requests').insert({
-    user_id: req.user!.id, amount, currency: 'GHS', payment_provider: 'moolre', reference, status: 'pending',
-    metadata: { requested_wallet_currency: wallet.currency, country: user.country },
+  const { amount, idempotency_key } = req.body as z.infer<typeof moolreInitSchema>;
+  const prepared = await prepareGhanaDeposit({
+    userId: req.user!.id, provider: 'moolre', amount, key: idempotency_key, metadata: { payment_mode: 'hosted' },
   });
-  if (error) return sendError(res, 'Could not create deposit request', 500);
+  if (prepared.error !== undefined) return sendError(res, prepared.error, 409);
+  const { id, reference, status, ghana_checkout_url } = prepared.deposit;
+  if (!prepared.created) return sendSuccess(res, { authorization_url: ghana_checkout_url, reference, status });
   try {
     const link = await MoolreService.createPaymentLink(amount, reference, { user_id: req.user!.id, deposit_reference: reference });
+    await supabase.from('deposit_requests').update({ ghana_checkout_url: link.authorizationUrl }).eq('id', id);
     return sendSuccess(res, { authorization_url: link.authorizationUrl, reference });
   } catch (err) {
-    await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre checkout creation failed' }).eq('reference', reference);
     if (err instanceof MoolreApiError) {
+      await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre checkout rejected' }).eq('id', id).eq('status', 'pending');
       return sendError(res, `Moolre rejected the checkout request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502);
     }
-    throw err;
+    return sendSuccess(res, { reference, status: 'pending' }, 202);
   }
 }));
 
@@ -682,7 +706,10 @@ router.get('/admin/deposits', authenticate, requireAdmin, asyncHandler(async (re
     count = fbCount;
   }
 
-  return sendPaginated(res, data ?? [], count ?? 0, page, limit);
+  const rows = (data ?? []).map(({ ghana_checkout_url, ghana_idempotency_key, ...row }) => ({
+    ...row, requires_provider_verification: Boolean(ghana_idempotency_key),
+  }));
+  return sendPaginated(res, rows, count ?? 0, page, limit);
 }));
 
 // POST /payments/admin/deposits/:id/approve
@@ -694,6 +721,9 @@ router.post('/admin/deposits/:id/approve', authenticate, requireAdmin, validateB
     .from('deposit_requests').select('*').eq('id', id).single();
   if (error || !deposit) return sendError(res, 'Deposit not found', 404);
   if (deposit.status !== 'pending') return sendError(res, 'Deposit already processed', 400);
+  if (deposit.ghana_idempotency_key && ['paystack', 'moolre'].includes(deposit.payment_provider)) {
+    return sendError(res, 'This deposit requires provider verification', 409);
+  }
 
   // For USDT deposits going into NGN or GHS wallets, the admin must supply
   // credited_amount (the local-currency equivalent). For USD wallets or direct
@@ -745,6 +775,9 @@ router.post('/admin/deposits/:id/reject', authenticate, requireAdmin, validateBo
   const { data: deposit } = await supabase.from('deposit_requests').select('*').eq('id', id).single();
   if (!deposit) return sendError(res, 'Deposit not found', 404);
   if (deposit.status !== 'pending') return sendError(res, 'Deposit already processed', 400);
+  if (deposit.ghana_idempotency_key && ['paystack', 'moolre'].includes(deposit.payment_provider)) {
+    return sendError(res, 'This deposit requires provider verification', 409);
+  }
 
   await supabase.from('deposit_requests').update({ status: 'rejected', reviewed_by: req.user!.id, reviewed_at: new Date().toISOString(), notes }).eq('id', id);
   await NotificationService.send(deposit.user_id, 'system', 'Deposit Rejected', `Your deposit of ${deposit.currency} ${deposit.amount} was rejected. ${notes ?? ''}`);

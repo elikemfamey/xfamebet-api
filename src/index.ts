@@ -20,6 +20,7 @@ import betRoutes from './routes/bets';
 import affiliateRoutes from './routes/affiliates';
 import adminRoutes from './routes/admin';
 import simulationRoutes from './routes/simulation';
+import { paystackWebhook } from './routes/payments/ghanaDeposits';
 import fraudRoutes from './routes/fraud';
 import matchRoutes from './routes/matches';
 import teamLogoRoutes from './routes/teams';
@@ -69,6 +70,7 @@ app.use(cors({
 
 // Middleware
 app.use(compression() as unknown as express.RequestHandler);
+app.use('/api/payments/paystack/webhook', paystackWebhook);
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('combined', { stream: { write: (msg) => logger.info(msg.trim()) } }));

@@ -8,6 +8,8 @@ import { ScriptedMatchEngine } from '../services/scriptedMatchEngine';
 import { refreshPopularMatches } from '../services/popularMatchService';
 import { logger } from '../utils/logger';
 import { MoolreService } from '../services/moolreService';
+import { paystackConfig, verifyAndSettlePaystack } from '../services/paystackDepositService';
+import { NotificationService } from '../services/notificationService';
 import { ingestUpcomingFootballOdds, expireStaleUpcomingFootballOdds } from '../services/upcomingFootballOddsService';
 import { settlePendingBets } from '../services/betSettlementService';
 import { ingestUpcomingBasketballOdds } from '../services/oddsIngestionService';
@@ -28,18 +30,37 @@ async function fetchLiveOdds(): Promise<void> {
 }
 
 export function startWorkers() {
-  // Recover Moolre deposits when a provider callback was delayed or missed.
+  let reconcilingGhanaDeposits = false;
   cron.schedule('*/15 * * * *', async () => {
-    if (!MoolreService.isConfigured()) return;
+    if (reconcilingGhanaDeposits) return;
+    reconcilingGhanaDeposits = true;
     try {
-      const { data: pending } = await supabase.from('deposit_requests')
-        .select('id, reference, amount').eq('payment_provider', 'moolre').eq('status', 'pending')
-        .lt('created_at', new Date(Date.now() - 60_000).toISOString()).limit(100);
-      for (const deposit of pending ?? []) {
-        try { await MoolreService.verifyAndCredit(deposit); }
-        catch (err) { logger.warn('Moolre reconciliation failed', { depositId: deposit.id, err }); }
+      for (const provider of ['moolre', 'paystack'] as const) {
+        if (provider === 'moolre' ? !MoolreService.isConfigured() : !paystackConfig()) continue;
+        const query = supabase.from('deposit_requests').select('id, reference, amount, status, user_id, metadata')
+          .eq('payment_provider', provider).eq('status', 'pending')
+          .lt('created_at', new Date(Date.now() - 60_000).toISOString())
+          .order('ghana_checked_at', { nullsFirst: true }).order('created_at').limit(30);
+        const { data: pending, error } = await (provider === 'paystack' ? query.not('ghana_idempotency_key', 'is', null) : query);
+        if (error) { logger.warn('Could not list pending Ghana deposits', { provider }); continue; }
+        for (const deposit of pending ?? []) {
+          const { error: checkedError } = await supabase.from('deposit_requests')
+            .update({ ghana_checked_at: new Date().toISOString() }).eq('id', deposit.id).eq('status', 'pending');
+          if (checkedError) continue;
+          try {
+            if (provider === 'paystack') await verifyAndSettlePaystack(deposit);
+            else {
+              const result = await MoolreService.verifyAndCredit(deposit);
+              if (result?.user_id && !result.already_completed) {
+                await NotificationService.send(result.user_id, 'deposit_approved', 'Deposit Approved',
+                  `Your Moolre deposit of GHS ${result.amount} has been credited.`);
+              }
+            }
+          } catch { logger.warn('Ghana deposit reconciliation failed', { provider, depositId: deposit.id }); }
+        }
       }
-    } catch (err) { logger.error('Moolre reconciliation worker error', { err }); }
+    } catch { logger.error('Ghana deposit reconciliation worker failed'); }
+    finally { reconcilingGhanaDeposits = false; }
   });
   // Refresh popular matches every day at midnight
   cron.schedule('0 0 * * *', async () => {

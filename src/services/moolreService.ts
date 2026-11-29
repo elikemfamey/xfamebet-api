@@ -1,6 +1,7 @@
 import { env } from '../config/env';
 import { supabase } from '../config/supabase';
 import { logger } from '../utils/logger';
+import { withGhanaWalletLock } from './ghanaDepositService';
 
 type MoolreStatus = {
   txstatus?: number | string;
@@ -49,6 +50,7 @@ export class MoolreService {
   static async createPaymentLink(amount: number, reference: string, metadata: Record<string, unknown>) {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
     const response = await fetch('https://api.moolre.com/embed/link', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
       body: JSON.stringify({
         type: 1, amount: amount.toFixed(2), email: env.MOOLRE_BUSINESS_EMAIL,
@@ -57,6 +59,7 @@ export class MoolreService {
         currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER, metadata,
       }),
     });
+    if (response.status >= 500) throw new Error('Moolre checkout status is uncertain');
     const body = await response.json() as { status?: number; code?: string; message?: string; data?: { authorization_url?: string; reference?: string } };
     if (!response.ok || body.status !== 1 || !body.data?.authorization_url) {
       throw new MoolreApiError(body.code, body.message || 'Moolre link creation failed');
@@ -67,6 +70,7 @@ export class MoolreService {
   static async getPaymentStatus(reference: string): Promise<MoolreStatus | null> {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
     const response = await fetch('https://api.moolre.com/open/transact/status', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
       body: JSON.stringify({ type: 1, idtype: 1, id: reference, accountnumber: env.MOOLRE_ACCOUNT_NUMBER }),
     });
@@ -79,6 +83,7 @@ export class MoolreService {
   }): Promise<MoolreCollectionResponse> {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
     const response = await fetch('https://api.moolre.com/open/transact/payment', {
+      signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
       body: JSON.stringify({
         type: 1, channel: input.channel, currency: 'GHS', payer: input.phone,
@@ -86,6 +91,7 @@ export class MoolreService {
         ...(input.otpCode ? { otpcode: input.otpCode } : {}), accountnumber: env.MOOLRE_ACCOUNT_NUMBER,
       }),
     });
+    if (response.status >= 500) throw new Error('Moolre payment request status is uncertain');
     const body = await response.json() as { status?: number | string; code?: string; message?: string | null; data?: string };
     if (!response.ok || Number(body.status) !== 1) throw new MoolreApiError(body.code, body.message || 'Moolre payment request failed');
     return { code: body.code, message: body.message, data: body.data };
@@ -96,18 +102,21 @@ export class MoolreService {
     return Number(status.txstatus) === 1
       && status.accountnumber === env.MOOLRE_ACCOUNT_NUMBER
       && status.externalref === reference
+      && (!status.currency || status.currency === 'GHS')
       && Number(status.amount ?? status.value) === Number(amount);
   }
 
   /** Verifies with Moolre's status API before the database RPC can credit funds. */
-  static async verifyAndCredit(deposit: { id: string; reference: string; amount: number }) {
+  static async verifyAndCredit(deposit: { id: string; reference: string; amount: number; user_id: string }) {
     const status = await this.getPaymentStatus(deposit.reference);
     if (!this.isVerifiedSuccess(status, deposit.reference, deposit.amount)) return null;
     const transactionId = String(status?.transactionid ?? '');
     if (!transactionId) return null;
-    const { data, error } = await supabase.rpc('finalize_moolre_deposit', {
+    const settlement = await withGhanaWalletLock(deposit.user_id, async () => supabase.rpc('finalize_verified_moolre_ghana_deposit', {
       p_deposit_id: deposit.id, p_transaction_id: transactionId, p_provider_payload: status,
-    });
+    }));
+    if (!settlement) return null;
+    const { data, error } = settlement;
     if (error) throw new Error(error.message);
     const result = data as { already_completed?: boolean; user_id?: string; amount?: number };
 
