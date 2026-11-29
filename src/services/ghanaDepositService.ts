@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { supabase } from '../config/supabase';
 import { redis, REDIS_KEYS } from '../config/redis';
+import { logger } from '../utils/logger';
 
 export type GhanaProvider = 'moolre' | 'paystack';
 export const ghanaDepositAmount = z.number()
@@ -53,6 +54,11 @@ export async function prepareGhanaDeposit(input: {
   });
   if (error) {
     if (error.code === 'P0001') return { error: error.message } as const;
+    logger.error('Ghana deposit preparation failed', {
+      provider: input.provider,
+      databaseCode: error.code,
+      databaseMessage: error.message,
+    });
     throw new Error('Could not create Ghana deposit request');
   }
   return data as { created: boolean; deposit: GhanaDeposit; error?: never };

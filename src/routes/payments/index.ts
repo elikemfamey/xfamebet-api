@@ -251,7 +251,9 @@ router.post('/moolre/initialize', authenticate, paymentLimiter, validateBody(moo
   const { id, reference, status, ghana_checkout_url } = prepared.deposit;
   if (!prepared.created) return sendSuccess(res, { authorization_url: ghana_checkout_url, reference, status });
   try {
-    const link = await MoolreService.createPaymentLink(amount, reference, { user_id: req.user!.id, deposit_reference: reference });
+    const link = await MoolreService.createPaymentLink(
+      amount, reference, { user_id: req.user!.id, deposit_reference: reference }, req.get('origin'),
+    );
     await supabase.from('deposit_requests').update({ ghana_checkout_url: link.authorizationUrl }).eq('id', id);
     return sendSuccess(res, { authorization_url: link.authorizationUrl, reference });
   } catch (err) {

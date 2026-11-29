@@ -48,9 +48,11 @@ export class MoolreService {
     };
   }
 
-  static async createPaymentLink(amount: number, reference: string, metadata: Record<string, unknown>) {
+  static async createPaymentLink(amount: number, reference: string, metadata: Record<string, unknown>, requestOrigin?: string) {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
-    const redirect = new URL('/wallet/deposit', env.FRONTEND_URL);
+    const allowedOrigins = env.FRONTEND_URL.split(',').map(origin => origin.trim()).filter(Boolean);
+    const returnOrigin = requestOrigin && allowedOrigins.includes(requestOrigin) ? requestOrigin : allowedOrigins[0];
+    const redirect = new URL('/wallet/deposit', returnOrigin);
     redirect.search = new URLSearchParams({ moolre: 'return', reference }).toString();
     const response = await fetch('https://api.moolre.com/embed/link', {
       signal: AbortSignal.timeout(8000),
