@@ -52,9 +52,19 @@ export class MoolreService {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
     const allowedOrigins = env.FRONTEND_URL.split(',').map(origin => origin.trim()).filter(Boolean);
     const returnOrigin = requestOrigin && allowedOrigins.includes(requestOrigin) ? requestOrigin : allowedOrigins[0];
+    if (!returnOrigin || !URL.canParse(returnOrigin)) {
+      throw new Error('Moolre checkout requires a valid FRONTEND_URL');
+    }
     const redirect = new URL('/wallet/deposit', returnOrigin);
     redirect.search = new URLSearchParams({ moolre: 'return', reference }).toString();
-    const callback = new URL('/api/payments/moolre/webhook', env.API_URL);
+    const configuredApiUrl = env.API_URL.trim();
+    const apiOrigin = env.NODE_ENV === 'production' &&
+      (!/^https:\/\//i.test(configuredApiUrl) || !URL.canParse(configuredApiUrl))
+      ? process.env.RENDER_EXTERNAL_URL?.trim() : configuredApiUrl;
+    if (!apiOrigin || !URL.canParse(apiOrigin) || !/^https?:\/\//i.test(apiOrigin)) {
+      throw new Error('Moolre checkout requires a valid public API_URL');
+    }
+    const callback = new URL('/api/payments/moolre/webhook', apiOrigin);
     const response = await fetch('https://api.moolre.com/embed/link', {
       signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
@@ -64,6 +74,11 @@ export class MoolreService {
         redirect: redirect.toString(), reusable: '0', expiration_time: 30,
         currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER.trim(), metadata,
       }),
+    }).catch((error: unknown) => {
+      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        throw new Error('Moolre checkout request timed out');
+      }
+      throw new Error('Could not connect to the Moolre checkout endpoint');
     });
     if (response.status >= 500 || response.status === 429 || response.status === 409) {
       throw new Error(`Moolre checkout returned HTTP ${response.status}`);
