@@ -54,14 +54,15 @@ export class MoolreService {
     const returnOrigin = requestOrigin && allowedOrigins.includes(requestOrigin) ? requestOrigin : allowedOrigins[0];
     const redirect = new URL('/wallet/deposit', returnOrigin);
     redirect.search = new URLSearchParams({ moolre: 'return', reference }).toString();
+    const callback = new URL('/api/payments/moolre/webhook', env.API_URL);
     const response = await fetch('https://api.moolre.com/embed/link', {
       signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
       body: JSON.stringify({
-        type: 1, amount: amount.toFixed(2), email: env.MOOLRE_BUSINESS_EMAIL,
-        externalref: reference, callback: `${env.API_URL}/api/payments/moolre/webhook`,
+        type: 1, amount: amount.toFixed(2), email: env.MOOLRE_BUSINESS_EMAIL.trim(),
+        externalref: reference, callback: callback.toString(),
         redirect: redirect.toString(), reusable: '0', expiration_time: 30,
-        currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER, metadata,
+        currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER.trim(), metadata,
       }),
     });
     if (response.status >= 500) throw new Error('Moolre checkout status is uncertain');
@@ -69,9 +70,11 @@ export class MoolreService {
       status?: number | string;
       code?: string;
       message?: string | string[];
-      data?: { authorization_url?: string; reference?: string };
+      data?: { authorization_url?: string; reference?: string } | string;
+      meta?: { requestid?: string };
     } | null;
-    const authorizationUrl = body?.data?.authorization_url;
+    const link = typeof body?.data === 'object' ? body.data : undefined;
+    const authorizationUrl = link?.authorization_url;
     if (!response.ok || Number(body?.status) !== 1 || typeof authorizationUrl !== 'string' || !authorizationUrl.trim()) {
       const message = Array.isArray(body?.message) ? body.message.join(' ').trim() : body?.message?.trim();
       logger.warn('Moolre checkout link rejected', {
@@ -79,11 +82,15 @@ export class MoolreService {
         httpStatus: response.status,
         providerStatus: body?.status,
         providerCode: body?.code,
+        providerRequestId: body?.meta?.requestid ?? response.headers.get('x-request-id'),
+        validationField: typeof body?.data === 'string' &&
+          /^(type|amount|email|externalref|callback|redirect|reusable|expiration_time|currency|accountnumber|metadata|all)$/.test(body.data)
+          ? body.data : undefined,
         hasCheckoutUrl: Boolean(authorizationUrl),
       });
       throw new MoolreApiError(body?.code, message || `Moolre checkout returned HTTP ${response.status} without a usable payment link`);
     }
-    return { authorizationUrl, reference: body?.data?.reference ?? reference };
+    return { authorizationUrl, reference: link?.reference ?? reference };
   }
 
   static async getPaymentStatus(reference: string): Promise<MoolreStatus | null> {
