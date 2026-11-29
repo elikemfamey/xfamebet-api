@@ -16,6 +16,8 @@ import { getCachedLiveScores } from '../../services/liveScoreService';
 import { resolveCanonicalEventId } from '../../services/liveFixtureIdentityService';
 
 const router = Router();
+const MINIMUM_STAKE_GHS = 200;
+const MAXIMUM_STAKE = 100000;
 
 // Generates an 8-char booking code avoiding visually ambiguous chars
 function generateShareCode(): string {
@@ -39,6 +41,34 @@ router.get('/share/:code', async (req, res) => {
 
 router.use(authenticate);
 
+async function getStakeLimits(userId: string) {
+  const wallet = await WalletService.getBalance(userId);
+  const currency = wallet.currency;
+  if (currency === 'GHS') return { currency, minimum: MINIMUM_STAKE_GHS, maximum: MAXIMUM_STAKE };
+
+  const { data, error } = await supabase.from('currency_exchange_rates')
+    .select('currency, usd_rate').in('currency', ['GHS', currency]);
+  if (error) throw error;
+  const ghsRate = Number(data?.find(rate => rate.currency === 'GHS')?.usd_rate);
+  const walletRate = currency === 'USD' ? 1 : Number(data?.find(rate => rate.currency === currency)?.usd_rate);
+  const converted = MINIMUM_STAKE_GHS * ghsRate / walletRate;
+  if (!Number.isFinite(converted) || converted <= 0) throw new Error('Stake exchange rate is unavailable');
+
+  // Drop floating-point noise so exact cent amounts round up only when needed.
+  const minorUnits = Number((converted * 100).toPrecision(15));
+  return { currency, minimum: Math.ceil(minorUnits) / 100, maximum: MAXIMUM_STAKE };
+}
+
+router.get('/stake-limits', async (req, res) => {
+  try {
+    const limits = await getStakeLimits(req.user!.id);
+    res.set('Cache-Control', 'no-store');
+    return sendSuccess(res, limits);
+  } catch {
+    return sendError(res, 'Stake limits are temporarily unavailable', 503);
+  }
+});
+
 const selectionSchema = z.object({
   event_id: z.string(),
   event_name: z.string(),
@@ -48,7 +78,7 @@ const selectionSchema = z.object({
 });
 
 const placeBetSchema = z.object({
-  stake: z.number().min(0.5).max(100000),
+  stake: z.number().positive().max(MAXIMUM_STAKE),
   bet_type: z.enum(['single', 'multi', 'accumulator', 'system', 'bet_builder']),
   use_bonus: z.boolean().default(false),
   selections: z.array(selectionSchema).min(1).max(20),
@@ -85,6 +115,13 @@ async function currentEstimatedOdds(selection: Selection): Promise<CurrentOdds |
 router.post('/place', betLimiter, validateBody(placeBetSchema), async (req, res) => {
   const { stake, bet_type, use_bonus, selections } = req.body as PlaceBetBody;
   const userId = req.user!.id;
+
+  try {
+    const { currency, minimum } = await getStakeLimits(userId);
+    if (stake < minimum) return sendError(res, `Minimum stake is ${currency} ${minimum.toFixed(2)}`, 400);
+  } catch {
+    return sendError(res, 'Stake limits are temporarily unavailable', 503);
+  }
 
   // Check responsible gambling
   const { data: rgLimit } = await supabase.from('responsible_gambling_limits')
