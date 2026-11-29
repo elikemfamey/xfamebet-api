@@ -65,8 +65,10 @@ export class MoolreService {
         currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER.trim(), metadata,
       }),
     });
-    if (response.status >= 500) throw new Error('Moolre checkout status is uncertain');
-    const body = await response.json() as {
+    if (response.status >= 500 || response.status === 429 || response.status === 409) {
+      throw new Error(`Moolre checkout returned HTTP ${response.status}`);
+    }
+    const body = await response.json().catch(() => null) as {
       status?: number | string;
       code?: string;
       message?: string | string[];
@@ -75,6 +77,9 @@ export class MoolreService {
     } | null;
     const link = typeof body?.data === 'object' ? body.data : undefined;
     const authorizationUrl = link?.authorization_url;
+    if (body?.code === 'INP02' || (response.ok && !body)) {
+      throw new Error('Moolre checkout response could not confirm a new link');
+    }
     if (!response.ok || Number(body?.status) !== 1 || typeof authorizationUrl !== 'string' || !authorizationUrl.trim()) {
       const message = Array.isArray(body?.message) ? body.message.join(' ').trim() : body?.message?.trim();
       logger.warn('Moolre checkout link rejected', {

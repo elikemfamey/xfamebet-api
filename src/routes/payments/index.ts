@@ -12,6 +12,7 @@ import { env } from '../../config/env';
 import { AdminLogService } from '../../services/adminLogService';
 import { AffiliateService } from '../../services/affiliateService';
 import { MoolreApiError, MoolreService } from '../../services/moolreService';
+import { logger } from '../../utils/logger';
 import flutterwave, { flutterwaveLiveAvailable, flutterwaveTestAvailable, flutterwaveTestMinimum } from './flutterwave';
 import ghanaDeposits from './ghanaDeposits';
 import { ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
@@ -249,18 +250,27 @@ router.post('/moolre/initialize', authenticate, paymentLimiter, validateBody(moo
   });
   if (prepared.error !== undefined) return sendError(res, prepared.error, 409);
   const { id, reference, status, ghana_checkout_url } = prepared.deposit;
-  if (!prepared.created) return sendSuccess(res, { authorization_url: ghana_checkout_url, reference, status });
+  if (status !== 'pending' || ghana_checkout_url) {
+    return sendSuccess(res, { authorization_url: ghana_checkout_url, reference, status });
+  }
   try {
     const link = await MoolreService.createPaymentLink(
       amount, reference, { user_id: req.user!.id, deposit_reference: reference }, req.get('origin'),
     );
-    await supabase.from('deposit_requests').update({ ghana_checkout_url: link.authorizationUrl }).eq('id', id);
+    const { error } = await supabase.from('deposit_requests')
+      .update({ ghana_checkout_url: link.authorizationUrl }).eq('id', id).eq('status', 'pending');
+    if (error) logger.error('Could not save Moolre checkout link', { reference, databaseCode: error.code });
     return sendSuccess(res, { authorization_url: link.authorizationUrl, reference });
   } catch (err) {
     if (err instanceof MoolreApiError) {
-      await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre checkout rejected' }).eq('id', id).eq('status', 'pending');
+      await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre checkout rejected' })
+        .eq('id', id).eq('status', 'pending').is('ghana_checkout_url', null);
       return sendError(res, `Moolre rejected the checkout request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502, 'MOOLRE_REJECTED');
     }
+    logger.warn('Moolre checkout link unavailable', {
+      reference,
+      error: err instanceof Error && err.name !== 'TypeError' ? err.message : 'Invalid URL or network request failed',
+    });
     return sendSuccess(res, { reference, status: 'pending' }, 202);
   }
 }));
