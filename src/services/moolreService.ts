@@ -5,6 +5,7 @@ import { withGhanaWalletLock } from './ghanaDepositService';
 
 type MoolreStatus = {
   txstatus?: number | string;
+  payer?: string;
   accountnumber?: string;
   amount?: string | number;
   value?: string | number;
@@ -49,13 +50,15 @@ export class MoolreService {
 
   static async createPaymentLink(amount: number, reference: string, metadata: Record<string, unknown>) {
     if (!this.isConfigured()) throw new Error('Moolre is not configured');
+    const redirect = new URL('/wallet/deposit', env.FRONTEND_URL);
+    redirect.search = new URLSearchParams({ moolre: 'return', reference }).toString();
     const response = await fetch('https://api.moolre.com/embed/link', {
       signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
       body: JSON.stringify({
         type: 1, amount: amount.toFixed(2), email: env.MOOLRE_BUSINESS_EMAIL,
         externalref: reference, callback: `${env.API_URL}/api/payments/moolre/webhook`,
-        redirect: `${env.FRONTEND_URL}/wallet?deposit=moolre`, reusable: '0', expiration_time: 30,
+        redirect: redirect.toString(), reusable: '0', expiration_time: 30,
         currency: 'GHS', accountnumber: env.MOOLRE_ACCOUNT_NUMBER, metadata,
       }),
     });
@@ -130,14 +133,18 @@ export class MoolreService {
         .single();
       const metadata = (savedDeposit?.metadata ?? {}) as Record<string, unknown>;
       const paymentMethodId = typeof metadata.payment_method_id === 'string' ? metadata.payment_method_id : null;
-      if (!depositError && paymentMethodId && savedDeposit?.account_number) {
-        const { error: methodError } = await supabase
+      const hostedPayer = metadata.payment_mode === 'hosted' && typeof status?.payer === 'string'
+        ? status.payer.trim().replace(/^\+?233(?=\d{9}$)/, '0') : null;
+      const accountNumber = paymentMethodId ? savedDeposit?.account_number : hostedPayer;
+      if (!depositError && typeof accountNumber === 'string' && /^0\d{9}$/.test(accountNumber)) {
+        const methods = supabase
           .from('payment_methods')
           .update({ verified_phone: true, verified_at: new Date().toISOString() })
-          .eq('id', paymentMethodId)
           .eq('user_id', result.user_id)
-          .eq('account_number', savedDeposit.account_number)
+          .eq('account_number', accountNumber)
           .eq('status', 'active');
+        const { error: methodError } = await (paymentMethodId ? methods.eq('id', paymentMethodId)
+          : methods.in('method_type', ['momo_mtn', 'momo_telecel', 'momo_airteltigo']).eq('country', 'GH'));
         if (methodError) logger.warn('Moolre payment succeeded but the saved number could not be marked verified', {
           depositId: deposit.id, paymentMethodId, error: methodError.message,
         });

@@ -257,13 +257,12 @@ router.post('/moolre/initialize', authenticate, paymentLimiter, validateBody(moo
   } catch (err) {
     if (err instanceof MoolreApiError) {
       await supabase.from('deposit_requests').update({ status: 'rejected', notes: 'Moolre checkout rejected' }).eq('id', id).eq('status', 'pending');
-      return sendError(res, `Moolre rejected the checkout request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502);
+      return sendError(res, `Moolre rejected the checkout request${err.providerCode ? ` (${err.providerCode})` : ''}: ${err.message}`, 502, 'MOOLRE_REJECTED');
     }
     return sendSuccess(res, { reference, status: 'pending' }, 202);
   }
 }));
 
-// Moolre does not provide a documented callback signature; never trust its body.
 // Every callback is independently verified against Moolre's status endpoint.
 router.post('/moolre/webhook', asyncHandler(async (req, res) => {
   const payload = req.body as { data?: { externalref?: string } };
