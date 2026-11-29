@@ -38,13 +38,9 @@ const WITHDRAWAL_MIN_AMOUNT: Record<string, number> = { NGN: 5000, GHS: 50, USD:
 
 // ---------------------------------------------------------------------------
 
-const MINIMUM_GHS_DEPOSIT = 300;
-const moolreDepositAmount = z.number()
-  .min(MINIMUM_GHS_DEPOSIT, `Minimum deposit is GHS ${MINIMUM_GHS_DEPOSIT}`)
-  .max(100000);
-const moolreInitSchema = z.object({ amount: moolreDepositAmount });
+const moolreInitSchema = z.object({ amount: z.number().positive().max(100000) });
 const moolreMobileMoneySchema = z.object({
-  amount: moolreDepositAmount,
+  amount: z.number().positive().max(100000),
   network: z.enum(['mtn', 'telecel', 'airteltigo']),
   phone_number: z.string().regex(/^0\d{9}$/, 'Use a 10-digit Ghana phone number beginning with 0'),
   payment_method_id: z.string().uuid(),
