@@ -61,10 +61,14 @@ router.get('/dashboard', requireAffiliate, async (req, res) => {
     .select('id', { count: 'exact' }).eq('affiliate_id', affiliate.id);
 
   const { data: referrals } = await supabase.from('affiliate_referrals')
-    .select('deposit_total, betting_volume, commission_earned')
+    .select('betting_volume')
     .eq('affiliate_id', affiliate.id);
 
-  const totalDeposits = referrals?.reduce((s, r) => s + r.deposit_total, 0) ?? 0;
+  const { data: depositTotals, error: depositTotalsError } = await supabase.rpc('affiliate_deposit_totals', {
+    p_affiliate_id: affiliate.id,
+  });
+  if (depositTotalsError) return sendError(res, 'Could not load affiliate deposit totals', 503);
+  const totalDeposits = Number(depositTotals?.total ?? 0);
   const totalVolume = referrals?.reduce((s, r) => s + r.betting_volume, 0) ?? 0;
 
   const { count: clickCount } = await supabase.from('affiliate_clicks')
@@ -129,14 +133,26 @@ router.get('/referrals', requireAffiliate, async (req, res) => {
   const limit = 20;
   const offset = (page - 1) * limit;
 
-  const { data, count } = await supabase
+  const { data, count, error } = await supabase
     .from('affiliate_referrals')
     .select('*, users(username, country, created_at)', { count: 'exact' })
     .eq('affiliate_id', affiliate.id)
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
-  return sendPaginated(res, data ?? [], count ?? 0, page, limit);
+  if (error) return sendError(res, 'Could not load affiliate referrals', 503);
+  const referrals = data ?? [];
+  if (referrals.length === 0) return sendPaginated(res, [], count ?? 0, page, limit);
+
+  const { data: depositTotals, error: depositTotalsError } = await supabase.rpc('affiliate_deposit_totals', {
+    p_affiliate_id: affiliate.id,
+    p_referral_ids: referrals.map(referral => referral.id),
+  });
+  if (depositTotalsError) return sendError(res, 'Could not load affiliate deposit totals', 503);
+
+  return sendPaginated(res, referrals.map(referral => ({
+    ...referral, deposit_total: Number(depositTotals?.by_referral?.[referral.id] ?? 0),
+  })), count ?? 0, page, limit);
 });
 
 // GET /affiliates/earnings-chart
