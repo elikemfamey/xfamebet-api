@@ -6,7 +6,7 @@ import { withGhanaWalletLock } from './ghanaDepositService';
 type MoolreStatus = {
   txstatus?: number | string;
   payer?: string;
-  accountnumber?: string;
+  accountnumber?: string | number;
   amount?: string | number;
   value?: string | number;
   transactionid?: string | number;
@@ -43,8 +43,8 @@ export class MoolreService {
   private static headers() {
     return {
       'Content-Type': 'application/json',
-      'X-API-USER': env.MOOLRE_API_USER,
-      'X-API-PUBKEY': env.MOOLRE_PUBLIC_KEY,
+      'X-API-USER': env.MOOLRE_API_USER.trim(),
+      'X-API-PUBKEY': env.MOOLRE_PUBLIC_KEY.trim(),
     };
   }
 
@@ -118,10 +118,18 @@ export class MoolreService {
     const response = await fetch('https://api.moolre.com/open/transact/status', {
       signal: AbortSignal.timeout(8000),
       method: 'POST', headers: this.headers(),
-      body: JSON.stringify({ type: 1, idtype: 1, id: reference, accountnumber: env.MOOLRE_ACCOUNT_NUMBER }),
+      body: JSON.stringify({ type: 1, idtype: 1, id: reference, accountnumber: env.MOOLRE_ACCOUNT_NUMBER.trim() }),
     });
-    const body = await response.json() as { status?: number; data?: MoolreStatus };
-    return response.ok && body.status === 1 ? body.data ?? null : null;
+    const body = await response.json().catch(() => null) as {
+      status?: number | string; code?: string; data?: MoolreStatus; meta?: { requestid?: string };
+    } | null;
+    if (!body || !response.ok) {
+      logger.warn('Moolre payment status request failed', {
+        reference, httpStatus: response.status, providerCode: body?.code, providerRequestId: body?.meta?.requestid,
+      });
+      throw new Error('Moolre payment status is temporarily unavailable');
+    }
+    return Number(body.status) === 1 && body.data && typeof body.data === 'object' ? body.data : null;
   }
 
   static async requestMobileMoneyPayment(input: {
@@ -146,7 +154,7 @@ export class MoolreService {
   static isVerifiedSuccess(status: MoolreStatus | null, reference: string, amount: number): boolean {
     if (!status) return false;
     return Number(status.txstatus) === 1
-      && status.accountnumber === env.MOOLRE_ACCOUNT_NUMBER
+      && String(status.accountnumber ?? '').trim() === env.MOOLRE_ACCOUNT_NUMBER.trim()
       && status.externalref === reference
       && (!status.currency || status.currency === 'GHS')
       && Number(status.amount ?? status.value) === Number(amount);
@@ -155,15 +163,30 @@ export class MoolreService {
   /** Verifies with Moolre's status API before the database RPC can credit funds. */
   static async verifyAndCredit(deposit: { id: string; reference: string; amount: number; user_id: string }) {
     const status = await this.getPaymentStatus(deposit.reference);
-    if (!this.isVerifiedSuccess(status, deposit.reference, deposit.amount)) return null;
-    const transactionId = String(status?.transactionid ?? '');
-    if (!transactionId) return null;
+    if (Number(status?.txstatus) !== 1) return null;
+    const transactionId = String(status?.transactionid ?? '').trim();
+    if (!this.isVerifiedSuccess(status, deposit.reference, deposit.amount) || !transactionId) {
+      logger.warn('Moolre successful payment details did not match deposit', {
+        reference: deposit.reference,
+        accountMatches: String(status?.accountnumber ?? '').trim() === env.MOOLRE_ACCOUNT_NUMBER.trim(),
+        referenceMatches: status?.externalref === deposit.reference,
+        amountMatches: Number(status?.amount ?? status?.value) === Number(deposit.amount),
+        currencyMatches: !status?.currency || status.currency === 'GHS',
+        hasTransactionId: Boolean(transactionId),
+      });
+      return null;
+    }
     const settlement = await withGhanaWalletLock(deposit.user_id, async () => supabase.rpc('finalize_verified_moolre_ghana_deposit', {
       p_deposit_id: deposit.id, p_transaction_id: transactionId, p_provider_payload: status,
     }));
     if (!settlement) return null;
     const { data, error } = settlement;
-    if (error) throw new Error(error.message);
+    if (error) {
+      logger.error('Moolre verified deposit settlement failed', {
+        reference: deposit.reference, databaseCode: error.code, databaseMessage: error.message,
+      });
+      throw new Error('Could not settle verified Moolre deposit');
+    }
     const result = data as { already_completed?: boolean; user_id?: string; amount?: number };
 
     // A completed Moolre collection proves control of the payer number. Promote

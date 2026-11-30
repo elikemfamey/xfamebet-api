@@ -277,19 +277,40 @@ router.post('/moolre/initialize', authenticate, paymentLimiter, validateBody(moo
 
 // Every callback is independently verified against Moolre's status endpoint.
 router.post('/moolre/webhook', asyncHandler(async (req, res) => {
-  const payload = req.body as { data?: { externalref?: string } };
+  const payload = req.body as { data?: { externalref?: string; txstatus?: string | number } };
   const reference = payload?.data?.externalref;
-  if (reference) {
-    const { data: deposit } = await supabase.from('deposit_requests').select('id, user_id, amount, reference, status')
-      .eq('payment_provider', 'moolre').eq('reference', reference).single();
+  if (typeof reference === 'string' && reference) {
+    const { data: deposit, error } = await supabase.from('deposit_requests').select('id, user_id, amount, reference, status')
+      .eq('payment_provider', 'moolre').eq('reference', reference).maybeSingle();
+    if (error) return sendError(res, 'Could not look up Moolre deposit', 503);
     if (deposit?.status === 'pending') {
       const result = await MoolreService.verifyAndCredit(deposit);
+      if (!result && Number(payload.data?.txstatus) === 1) {
+        return sendError(res, 'Moolre verification is still pending', 503);
+      }
       if (result && !result.already_completed && result.user_id) {
         await NotificationService.send(result.user_id, 'deposit_approved', 'Deposit Approved', `Your Moolre deposit of GHS ${result.amount} has been credited.`);
       }
     }
   }
   return res.status(200).json({ received: true });
+}));
+
+router.post('/admin/deposits/:id/verify-moolre', authenticate, requireAdmin, paymentLimiter, asyncHandler(async (req, res) => {
+  const { data: deposit, error } = await supabase.from('deposit_requests')
+    .select('id, user_id, amount, reference, status').eq('id', req.params.id)
+    .eq('payment_provider', 'moolre').maybeSingle();
+  if (error) return sendError(res, 'Could not look up Moolre deposit', 503);
+  if (!deposit) return sendError(res, 'Moolre deposit not found', 404);
+  if (deposit.status !== 'pending') return sendSuccess(res, { status: deposit.status });
+
+  const result = await MoolreService.verifyAndCredit(deposit);
+  if (!result) return sendSuccess(res, { status: 'pending' });
+  if (!result.already_completed && result.user_id) {
+    await NotificationService.send(result.user_id, 'deposit_approved', 'Deposit Approved',
+      `Your Moolre deposit of GHS ${result.amount} has been credited.`);
+  }
+  return sendSuccess(res, { status: 'completed' });
 }));
 
 // POST /payments/manual-momo/deposit

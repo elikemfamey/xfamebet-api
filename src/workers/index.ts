@@ -42,11 +42,20 @@ export function startWorkers() {
           .lt('created_at', new Date(Date.now() - 60_000).toISOString())
           .order('ghana_checked_at', { nullsFirst: true }).order('created_at').limit(30);
         const { data: pending, error } = await (provider === 'paystack' ? query.not('ghana_idempotency_key', 'is', null) : query);
-        if (error) { logger.warn('Could not list pending Ghana deposits', { provider }); continue; }
+        if (error) {
+          logger.warn('Could not list pending Ghana deposits', {
+            provider, databaseCode: error.code, databaseMessage: error.message,
+          });
+          continue;
+        }
         for (const deposit of pending ?? []) {
           const { error: checkedError } = await supabase.from('deposit_requests')
             .update({ ghana_checked_at: new Date().toISOString() }).eq('id', deposit.id).eq('status', 'pending');
-          if (checkedError) continue;
+          if (checkedError) {
+            logger.warn('Could not record Ghana deposit reconciliation check', {
+              provider, depositId: deposit.id, databaseCode: checkedError.code,
+            });
+          }
           try {
             if (provider === 'paystack') await verifyAndSettlePaystack(deposit);
             else {
