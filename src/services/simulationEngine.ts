@@ -1,8 +1,8 @@
 import { supabase } from '../config/supabase';
-import { getIO, broadcastBetWon, broadcastWalletUpdate } from '../socket';
+import { getIO } from '../socket';
 import { redis, REDIS_KEYS } from '../config/redis';
 import { regulateOdds, OddsContext } from './liveOddsRegulator';
-import { WalletService } from './walletService';
+import { settleSimulationTicket } from './simulationTicketSettlement';
 import { logger } from '../utils/logger';
 
 interface MatchState {
@@ -805,7 +805,7 @@ export class SimulationEngine {
     const totalCorners = cornerEvents?.length ?? 0;
 
     const { data: pendingBets } = await supabase.from('bets')
-      .select('id, user_id, stake, potential_payout, bet_type')
+      .select('id, user_id')
       .eq('status', 'pending');
 
     if (!pendingBets) return;
@@ -817,6 +817,7 @@ export class SimulationEngine {
       if (!selections || selections.length === 0) continue;
 
       // Settle each selection for this match
+      const outcomes: { id: string; won: boolean }[] = [];
       for (const sel of selections) {
         let won = false;
         if (sel.market_type === 'match_winner') {
@@ -869,36 +870,10 @@ export class SimulationEngine {
             won = sel.selection === finalScore;
           }
         }
-        await supabase.from('bet_selections').update({ status: won ? 'won' : 'lost' }).eq('id', sel.id);
+        outcomes.push({ id: sel.id, won });
       }
 
-      // Check if ALL legs of this bet are now settled (handles accumulators across multiple matches)
-      const { data: allSels } = await supabase.from('bet_selections')
-        .select('status').eq('bet_id', bet.id);
-
-      if (!allSels || allSels.some(s => s.status === 'pending')) continue;
-
-      const betWon = allSels.every(s => s.status === 'won');
-      const betStatus = betWon ? 'won' : 'lost';
-      const payout = betWon ? bet.potential_payout : 0;
-
-      await supabase.from('bets').update({
-        status: betStatus,
-        settled_at: new Date().toISOString(),
-        payout,
-        metadata: { finalScores: { [eventId]: finalScore } },
-      }).eq('id', bet.id);
-
-      if (betWon) {
-        try {
-          const { new_balance } = await WalletService.credit(bet.user_id, payout, 'bet_win', undefined, undefined, `Bet won - ${bet.id}`);
-          broadcastWalletUpdate(bet.user_id, new_balance);
-          const { data: wallet } = await supabase.from('wallets').select('currency').eq('user_id', bet.user_id).single();
-          broadcastBetWon(bet.user_id, { betId: bet.id, amount: payout, currency: wallet?.currency ?? 'USD' });
-        } catch (e) {
-          logger.error('Failed to credit win payout', { betId: bet.id, error: e });
-        }
-      }
+      await settleSimulationTicket(bet.id, bet.user_id, eventId, finalScore, outcomes);
     }
   }
 }

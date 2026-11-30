@@ -176,6 +176,7 @@ const createSchema = z.object({
 
   // Scripted match
   is_scripted:     z.boolean().default(false),
+  simulation_mode: z.enum(['scripted', 'generated']).default('scripted'),
   script_events:   z.array(scriptEventSchema).default([]),
   script_stats:    scriptStatsSchema.optional(),
   // Declare the winner upfront so the system knows how to settle bets
@@ -267,8 +268,8 @@ router.post('/admin/create', authenticate, requireAdmin, validateBody(createSche
     is_admin_created:  true,
     created_by:        user?.id,
     // scripted fields
-    // Admin matches are deterministic. An empty event plan deliberately ends 0-0.
-    is_scripted:     true,
+    // Existing admin forms default to scripted matches. The fixture batch opts into simulation.
+    is_scripted:     body.simulation_mode === 'scripted',
     script_events:   body.script_events,
     script_stats:    body.script_stats ?? {},
     declared_result: body.declared_result ?? null,
