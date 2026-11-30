@@ -5,8 +5,9 @@ import { redis, REDIS_KEYS } from '../config/redis';
 import { logger } from '../utils/logger';
 
 export type GhanaProvider = 'moolre' | 'paystack';
+export const GHANA_DEPOSIT_MINIMUM = 50;
 export const ghanaDepositAmount = z.number()
-  .min(150, 'Minimum deposit is GHS 150')
+  .min(GHANA_DEPOSIT_MINIMUM, `Minimum deposit is GHS ${GHANA_DEPOSIT_MINIMUM}`)
   .max(100000, 'Maximum deposit is GHS 100,000')
   .multipleOf(0.01, 'Enter an amount with no more than two decimal places');
 export const ghanaDepositKey = z.string().uuid().optional();

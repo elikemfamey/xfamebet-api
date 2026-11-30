@@ -15,7 +15,7 @@ import { MoolreApiError, MoolreService } from '../../services/moolreService';
 import { logger } from '../../utils/logger';
 import flutterwave, { flutterwaveLiveAvailable, flutterwaveTestAvailable, flutterwaveTestMinimum } from './flutterwave';
 import ghanaDeposits from './ghanaDeposits';
-import { ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
+import { GHANA_DEPOSIT_MINIMUM, ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
 import {
   GLOBAL_PLATFORM_CONTROLS_ID,
   WITHDRAWAL_REQUIREMENT_MIGRATION_REQUIRED,
@@ -432,10 +432,10 @@ router.get('/payment-info', authenticate, asyncHandler(async (_req, res) => {
       binance_uid: env.BINANCE_UID || null,
       binance_name: env.BINANCE_NAME || null,
     },
-    minimums: { crypto_usd: 30, momo_ghs: 300, bank_ngn: 30000 },
+    minimums: { crypto_usd: 30, momo_ghs: GHANA_DEPOSIT_MINIMUM, bank_ngn: 30000 },
     quick_picks: {
       crypto_usd: [30, 50, 100, 200, 500],
-      momo_ghs: [300, 500, 1000, 1500, 2000],
+      momo_ghs: [GHANA_DEPOSIT_MINIMUM, 300, 500, 1000, 1500, 2000],
       bank_ngn: [30000, 50000, 100000, 200000, 500000],
     },
   });

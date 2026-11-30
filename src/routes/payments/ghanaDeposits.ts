@@ -5,7 +5,7 @@ import { authenticate, authorize } from '../../middleware/auth';
 import { paymentLimiter } from '../../middleware/rateLimiter';
 import { validateBody } from '../../middleware/validate';
 import { MoolreService } from '../../services/moolreService';
-import { getGhanaDepositSettings, ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
+import { GHANA_DEPOSIT_MINIMUM, getGhanaDepositSettings, ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
 import { findPaystackDeposit, initializePaystackDeposit, parsePaystackJson, paystackCheckoutAvailable, paystackConfig,
   validPaystackTransactionId, verifyAndSettlePaystack, verifyPaystackSignature } from '../../services/paystackDepositService';
 import { asyncHandler, sendError, sendSuccess } from '../../utils/response';
@@ -21,7 +21,7 @@ router.get('/ghana/availability', asyncHandler(async (_req, res) => {
   res.set('Cache-Control', 'no-store');
   const settings = await getGhanaDepositSettings();
   const provider = settings.active_provider;
-  return sendSuccess(res, { provider: provider && providerConfiguration()[provider] ? provider : null, minimum: 150, maximum: 100000 });
+  return sendSuccess(res, { provider: provider && providerConfiguration()[provider] ? provider : null, minimum: GHANA_DEPOSIT_MINIMUM, maximum: 100000 });
 }));
 
 router.get('/admin/ghana-deposit-provider', authenticate, superAdmin, asyncHandler(async (_req, res) => {
