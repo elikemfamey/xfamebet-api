@@ -167,7 +167,13 @@ async function settlePayment(key: string, reference: string, transactionId: stri
     const { data: result, error: settlementError } = await supabase.rpc('finalize_flutterwave_ngn_deposit', {
       p_reference: reference, p_transaction_id: transactionId, p_amount: Number(transaction.amount),
     });
-    if (settlementError) throw settlementError;
+    if (settlementError) {
+      logger.error('Flutterwave verified deposit settlement failed', {
+        reference, transactionId, databaseCode: settlementError.code, databaseMessage: settlementError.message,
+      });
+      throw settlementError;
+    }
+    if (typeof result?.credited !== 'boolean') throw new Error('Flutterwave settlement returned no result');
     if (result?.credited) broadcastWalletUpdate(intent.user_id, Number(result.balance));
   } finally {
     await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end",
