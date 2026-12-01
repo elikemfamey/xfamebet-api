@@ -8,7 +8,7 @@ import {
   signRefreshToken, verifyRefreshToken, hashToken,
   generateReferralCode, generateOtp
 } from '../../utils/crypto';
-import { sendSuccess, sendError } from '../../utils/response';
+import { sendSuccess, sendError, asyncHandler } from '../../utils/response';
 import { authenticate } from '../../middleware/auth';
 import { authLimiter } from '../../middleware/rateLimiter';
 import { validateBody } from '../../middleware/validate';
@@ -16,6 +16,7 @@ import { FraudService } from '../../services/fraudService';
 import { NotificationService } from '../../services/notificationService';
 import { sendOtpSms, SmsError } from '../../services/smsService';
 import { env } from '../../config/env';
+import { passwordResetEmailAvailable, sendPasswordResetEmail } from '../../services/passwordResetEmail';
 
 const router = Router();
 
@@ -65,13 +66,13 @@ const otpSchema = z.object({
 });
 
 const resetSchema = z.object({
-  email: z.string().email().optional(),
-  phone: z.string().min(10).max(20).optional(),
-}).refine(d => d.email || d.phone, { message: 'Email or phone number required' });
+  email: z.string().trim().max(254).email().optional(),
+  phone: z.string().trim().min(10).max(20).optional(),
+}).refine(d => Boolean(d.email) !== Boolean(d.phone), { message: 'Enter either an email or a phone number' });
 
 const resetPasswordSchema = z.object({
-  token: z.string(),
-  password: z.string().min(8),
+  token: z.string().regex(/^[a-f0-9-]{36}:\d{6}$/i, 'Enter a valid reset code'),
+  password: z.string().min(8).max(100),
 });
 
 // POST /auth/register
@@ -408,68 +409,96 @@ router.post('/logout', authenticate, async (req, res) => {
   return sendSuccess(res, { message: 'Logged out successfully' });
 });
 
-// POST /auth/reset-password (request)
-router.post('/reset-password', authLimiter, validateBody(resetSchema), async (req, res) => {
+const RESET_CODE_TTL = 600;
+
+// Check attempts and consume a valid code atomically, including concurrent confirmations.
+const consumeResetCode = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then return nil end
+  local accountKey = redis.call('HGET', KEYS[1], 'accountKey')
+  if redis.call('GET', accountKey) ~= KEYS[1] then return nil end
+  if redis.call('HGET', KEYS[1], 'digest') == ARGV[1] then
+    local details = redis.call('HGET', KEYS[1], 'details')
+    redis.call('DEL', KEYS[1], accountKey)
+    return details
+  end
+  if redis.call('HINCRBY', KEYS[1], 'attempts', 1) >= 5 then redis.call('DEL', KEYS[1]) end
+  return nil
+`;
+
+router.post('/reset-password', authLimiter, validateBody(resetSchema), asyncHandler(async (req, res) => {
   const { email, phone } = req.body;
-
-  if (phone) {
-    const cooldown = await redis.get(REDIS_KEYS.OTP_COOLDOWN(phone));
-    if (cooldown) return sendError(res, 'Please wait 60 seconds before requesting another reset code', 429);
+  const channel = email ? 'email' : 'phone';
+  if (email && !passwordResetEmailAvailable()) {
+    return sendError(res, 'Email reset is temporarily unavailable. Try your phone number.', 503);
+  }
+  if (!email && (env.NODE_ENV !== 'production' || !env.AT_API_KEY)) {
+    return sendError(res, 'SMS reset is temporarily unavailable. Try your email address.', 503);
   }
 
-  const query = supabase.from('users').select('id, phone, country');
-  const { data: user } = email
-    ? await query.eq('email', email).single()
-    : await query.eq('phone', phone).single();
+  const identifier = email ? email.toLowerCase() : phone;
+  const cooldown = await redis.set('pwd_reset_cooldown:' + hashToken(channel + ':' + identifier), '1', 'EX', 60, 'NX');
+  if (!cooldown) return sendError(res, 'Please wait 60 seconds before requesting another reset code', 429);
 
-  if (user) {
-    const otp = generateOtp();
-    await redis.setex(`pwd_reset:${user.id}`, 600, otp);
-
-    if (user.phone) {
-      try {
-        await sendOtpSms(user.phone, otp, user.country ?? 'GH');
-        await redis.setex(REDIS_KEYS.OTP_COOLDOWN(user.phone), 60, '1');
-      } catch (smsErr) {
-        logger.error('reset-password sms failed', { smsErr, phone: user.phone });
-      }
-    } else {
-      logger.info('pwd_reset_otp', { otp, user_id: user.id });
-    }
-  }
-
-  return sendSuccess(res, {
-    message: 'If that account exists, a reset code has been sent.',
-    user_id: user?.id ?? null,
+  const challenge = uuidv4();
+  const respond = () => sendSuccess(res, {
+    message: 'If that account exists and can receive a code, it will be sent.',
+    user_id: challenge,
   });
-});
-
-// POST /auth/reset-password/confirm
-router.post('/reset-password/confirm', authLimiter, validateBody(resetPasswordSchema), async (req, res) => {
-  const { token, password } = req.body;
-  const [userId, otp] = token.split(':');
-
-  const storedOtp = await redis.get(`pwd_reset:${userId}`);
-  if (!storedOtp || storedOtp !== otp) {
-    return sendError(res, 'Invalid or expired reset token', 400);
+  const query = supabase.from('users').select('id, email, phone, country');
+  const { data: user, error } = email
+    ? await query.ilike('email', email.replace(/[%_*\\]/g, '\\$&')).maybeSingle()
+    : await query.eq('phone', phone).maybeSingle();
+  if (error) {
+    logger.error('Password reset account lookup failed', { code: error.code });
+    return respond();
   }
+  const recipient = user?.[channel];
+  if (!user || !recipient) return respond();
 
+  const otp = generateOtp();
+  const key = 'pwd_reset_challenge:' + challenge;
+  const accountKey = 'pwd_reset_current:' + user.id;
+  const details = JSON.stringify({ userId: user.id, channel, recipient });
+  const writes = await redis.multi()
+    .hset(key, 'digest', hashToken(challenge + ':' + otp), 'details', details, 'accountKey', accountKey)
+    .expire(key, RESET_CODE_TTL)
+    .set(accountKey, key, 'EX', RESET_CODE_TTL)
+    .exec();
+  if (!writes || writes.some(([error]) => error)) throw new Error('Could not store password reset challenge');
+  try {
+    if (email) await sendPasswordResetEmail(recipient, otp);
+    else await sendOtpSms(recipient, otp, user.country ?? 'GH');
+  } catch {
+    await redis.del(key);
+    logger.error('Password reset delivery failed', { channel });
+  }
+  return respond();
+}));
+
+router.post('/reset-password/confirm', authLimiter, validateBody(resetPasswordSchema), asyncHandler(async (req, res) => {
+  const { token, password } = req.body;
+  const [challenge] = token.split(':');
+  const raw = await redis.eval(consumeResetCode, 1, 'pwd_reset_challenge:' + challenge, hashToken(token));
+  if (typeof raw !== 'string') return sendError(res, 'Invalid or expired reset code', 400);
+
+  const { userId, channel, recipient } = JSON.parse(raw) as { userId: string; channel: 'email' | 'phone'; recipient: string };
   const hash = await hashPassword(password);
-  await supabase.from('users').update({ password_hash: hash }).eq('id', userId);
-  await redis.del(`pwd_reset:${userId}`);
+  const { data: updated, error } = await supabase.from('users').update({ password_hash: hash })
+    .eq('id', userId).eq(channel, recipient).select('id').maybeSingle();
+  if (error) {
+    logger.error('Password reset update failed', { code: error.code });
+    return sendError(res, 'Could not reset your password. Request a new code and try again.', 503);
+  }
+  if (!updated) return sendError(res, 'Invalid or expired reset code', 400);
 
-  // Revoke all sessions
-  const sessions = await redis.keys(`session:*`);
+  const sessions = await redis.keys('session:*');
   for (const key of sessions) {
     const data = await redis.get(key);
-    if (data) {
-      const parsed = JSON.parse(data);
-      if (parsed.userId === userId) await redis.del(key);
-    }
+    if (data && JSON.parse(data).userId === userId) await redis.del(key);
   }
 
   return sendSuccess(res, { message: 'Password reset successful' });
-});
+}));
 
 // GET /auth/me
 router.get('/me', authenticate, async (req, res) => {
