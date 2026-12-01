@@ -268,7 +268,6 @@ router.post('/admin/create', authenticate, requireAdmin, validateBody(createSche
     is_admin_created:  true,
     created_by:        user?.id,
     // scripted fields
-    // Existing admin forms default to scripted matches. The fixture batch opts into simulation.
     is_scripted:     body.simulation_mode === 'scripted',
     script_events:   body.script_events,
     script_stats:    body.script_stats ?? {},
@@ -276,7 +275,7 @@ router.post('/admin/create', authenticate, requireAdmin, validateBody(createSche
   };
 
   let insertResult = await supabase.from('simulated_matches').insert(extendedInsert).select().single();
-  if (insertResult.error) {
+  if (insertResult.error && body.simulation_mode === 'generated') {
     // Fallback: extended columns not yet migrated
     insertResult = await supabase.from('simulated_matches').insert(baseInsert).select().single();
   }
