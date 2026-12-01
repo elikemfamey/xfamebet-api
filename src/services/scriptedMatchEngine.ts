@@ -793,7 +793,8 @@ export class ScriptedMatchEngine {
       updated_at: new Date().toISOString(),
     };
 
-    const rows = this.initialOdds(home, draw, away, overrides?.correctScoreOdds)
+    const correctScoreOdds = overrides?.correctScoreOdds ?? (match.markets?.includes('correct_score') ? {} : undefined);
+    const rows = this.initialOdds(home, draw, away, correctScoreOdds)
       .map(row => ({ ...base, ...row }));
     await supabase.from('odds_feed').upsert(rows, { onConflict: 'event_id,market_type,selection' });
   }
@@ -851,7 +852,7 @@ export class ScriptedMatchEngine {
       // Cards
       { market_type: 'cards',              selection: 'over_3.5',      odds_value: 1.90 },
       { market_type: 'cards',              selection: 'under_3.5',     odds_value: 1.90 },
-      // Correct score (inserted only when admin provides custom odds for this market)
+      // Correct score uses default prices with optional overrides.
       ...(correctScoreOdds !== undefined
         ? Object.entries({
             '0-0': 7.00, '1-0': 5.50, '0-1': 7.00, '1-1': 5.00,

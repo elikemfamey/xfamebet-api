@@ -168,7 +168,9 @@ const createSchema = z.object({
   correct_score_odds: z.record(z.string(), z.number().min(1.01)).optional(),
 
   // Markets
-  markets: z.array(z.string()).default(['match_winner', 'over_under', 'btts']),
+  markets: z.array(z.string()).default(() => [
+    ...new Set(ScriptedMatchEngine.initialOdds(1.90, 3.20, 1.90, {}).map(row => row.market_type)),
+  ]),
 
   // Scheduling — use 'now' to start immediately or an ISO datetime string
   scheduled_at: z.enum(['now']).or(z.string().datetime()).default('now'),
