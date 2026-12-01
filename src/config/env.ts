@@ -33,6 +33,7 @@ export const env = {
   SMTP_USER: process.env.SMTP_USER || '',
   SMTP_PASS: process.env.SMTP_PASS || '',
   SMTP_FROM: process.env.SMTP_FROM || 'support@primewin.site',
+  PASSWORD_RESET_EMAIL_RELAY_SECRET: process.env.PASSWORD_RESET_EMAIL_RELAY_SECRET || '',
 
   CRYPTO_WALLET_ADDRESS: process.env.CRYPTO_WALLET_ADDRESS || '',
   BINANCE_UID: process.env.BINANCE_UID || '',

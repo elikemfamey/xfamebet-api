@@ -1,0 +1,3 @@
+[functions.password-reset-email]
+# The function authenticates server-to-server requests with its own shared secret.
+verify_jwt = false

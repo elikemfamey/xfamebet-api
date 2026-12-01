@@ -1,34 +1,22 @@
 import { env } from '../config/env';
 
 export function passwordResetEmailAvailable(): boolean {
-  return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
+  return Boolean(env.SUPABASE_URL && env.PASSWORD_RESET_EMAIL_RELAY_SECRET.length >= 32);
 }
 
-const smtpOptions = {
-  host: env.SMTP_HOST,
-  port: env.SMTP_PORT,
-  secure: env.SMTP_PORT === 465,
-  requireTLS: env.SMTP_PORT !== 465,
-  auth: { user: env.SMTP_USER, pass: env.SMTP_PASS },
-  connectionTimeout: 8000,
-  greetingTimeout: 8000,
-  socketTimeout: 10000,
-};
-
-// Nodemailer is CommonJS. Keep the SMTP interface this service uses local.
-const nodemailer = require('nodemailer') as {
-  createTransport(options: typeof smtpOptions): {
-    sendMail(message: { from: string; to: string; subject: string; text: string }): Promise<{ accepted: unknown[] }>;
-  };
-};
-const transport = nodemailer.createTransport(smtpOptions);
-
 export async function sendPasswordResetEmail(recipient: string, code: string): Promise<void> {
-  const result = await transport.sendMail({
-    from: env.SMTP_FROM,
-    to: recipient,
-    subject: 'Your PrimeWin password reset code',
-    text: `Your password reset code is ${code}. It expires in 10 minutes. If you did not ask to reset your password, you can ignore this email.`,
+  if (!passwordResetEmailAvailable()) throw new Error('Password reset email relay is not configured');
+  const url = new URL('/functions/v1/password-reset-email', env.SUPABASE_URL);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.PASSWORD_RESET_EMAIL_RELAY_SECRET}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ recipient, code }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
   });
-  if (!result.accepted.length) throw new Error('SMTP did not accept the password reset email');
+  await response.body?.cancel();
+  if (!response.ok) throw new Error(`Password reset email relay returned HTTP ${response.status}`);
 }
