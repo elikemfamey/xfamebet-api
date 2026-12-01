@@ -1,11 +1,10 @@
-import nodemailer from 'nodemailer';
 import { env } from '../config/env';
 
 export function passwordResetEmailAvailable(): boolean {
   return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
 }
 
-const transport = nodemailer.createTransport({
+const smtpOptions = {
   host: env.SMTP_HOST,
   port: env.SMTP_PORT,
   secure: env.SMTP_PORT === 465,
@@ -14,7 +13,15 @@ const transport = nodemailer.createTransport({
   connectionTimeout: 8000,
   greetingTimeout: 8000,
   socketTimeout: 10000,
-});
+};
+
+// Nodemailer is CommonJS. Keep the SMTP interface this service uses local.
+const nodemailer = require('nodemailer') as {
+  createTransport(options: typeof smtpOptions): {
+    sendMail(message: { from: string; to: string; subject: string; text: string }): Promise<{ accepted: unknown[] }>;
+  };
+};
+const transport = nodemailer.createTransport(smtpOptions);
 
 export async function sendPasswordResetEmail(recipient: string, code: string): Promise<void> {
   const result = await transport.sendMail({
