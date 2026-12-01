@@ -1,7 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { RequestHandler, Router } from 'express';
+import { Router } from 'express';
 import { z } from 'zod';
-import multer from 'multer';
 import { supabase } from '../../config/supabase';
 import { WalletService } from '../../services/walletService';
 import { NotificationService } from '../../services/notificationService';
@@ -26,27 +24,6 @@ import {
 
 const receiptBucket = supabase.storage.from('screenshots');
 const receiptUrlPrefix = receiptBucket.getPublicUrl('deposit-screenshots/').data.publicUrl;
-const receiptExtensions = new Map([
-  ['image/jpeg', 'jpg'],
-  ['image/png', 'png'],
-  ['image/webp', 'webp'],
-]);
-
-const parseReceiptUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 3 * 1024 * 1024, files: 1 },
-}).single('screenshot') as unknown as RequestHandler;
-
-const uploadReceipt: RequestHandler = (req, res, next) => {
-  parseReceiptUpload(req, res, (error?: unknown) => {
-    if (!error) return next();
-    if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-      return sendError(res, 'Receipt must be 3 MB or smaller', 413);
-    }
-    return sendError(res, 'Upload one receipt image', 400);
-  });
-};
-
 const router = Router();
 router.use('/flutterwave', flutterwave);
 router.use(ghanaDeposits);
@@ -93,14 +70,6 @@ const mobileNumberSchema = z.object({
 });
 const withdrawalDepositRequirementSchema = z.object({
   enabled: z.boolean(),
-});
-
-const ngBankSchema = z.object({
-  amount: z.number().min(30000),
-  bank_name: z.string(),
-  account_name: z.string(),
-  reference: z.string(),
-  screenshot_url: z.string().min(1, 'A bank-transfer receipt is required'),
 });
 
 const usdtSchema = z.object({
@@ -361,36 +330,9 @@ router.post('/manual-momo/deposit', authenticate, paymentLimiter, validateBody(m
   return sendSuccess(res, { message: 'Deposit request submitted. Awaiting admin approval.' }, 201);
 }));
 
-// POST /payments/ng-bank/deposit
-router.post('/ng-bank/deposit', authenticate, paymentLimiter, validateBody(ngBankSchema), asyncHandler(async (req, res) => {
-  const { amount, bank_name, account_name, reference, screenshot_url } = req.body;
-
-  const { data: userRecord } = await supabase.from('users').select('country').eq('id', req.user!.id).single();
-
-  // Lock wallet on first deposit. If the wallet is already locked to a different
-  // currency, the deposit is still accepted; admin enters credited_amount at approval.
-  if (userRecord?.country !== 'NG') return sendError(res, 'Manual bank deposits are currently available to Nigeria users only', 403);
-
-  // Store target wallet currency so the admin sees what conversion is needed
-  const { data: walletRow } = await supabase.from('wallets').select('currency').eq('user_id', req.user!.id).single();
-  const walletCurrency = walletRow?.currency ?? 'NGN';
-
-  const { error } = await supabase.from('deposit_requests').insert({
-    user_id: req.user!.id,
-    amount,
-    currency: 'NGN',
-    payment_provider: 'ng_bank_transfer',
-    reference,
-    screenshot_url,
-    bank_name,
-    account_name,
-    status: 'pending',
-    metadata: { wallet_currency: walletCurrency },
-  });
-  if (error) return sendError(res, 'Failed to record deposit request', 500);
-
-  return sendSuccess(res, { message: 'Bank transfer request submitted. Awaiting admin approval.' }, 201);
-}));
+router.post('/ng-bank/deposit', authenticate, (_req, res) => {
+  return sendError(res, 'Bank transfer deposits are no longer available. Use Flutterwave or USDT.', 410);
+});
 
 // POST /payments/usdt-trc20/deposit
 router.post('/usdt-trc20/deposit', authenticate, paymentLimiter, validateBody(usdtSchema), asyncHandler(async (req, res) => {
@@ -436,43 +378,17 @@ router.get('/payment-info', authenticate, asyncHandler(async (_req, res) => {
       name: env.COMPANY_MOMO_NAME,
       number: env.COMPANY_MOMO_NUMBER,
     },
-    bank: {
-      bank_name: env.COMPANY_BANK_NAME || null,
-      account_name: env.COMPANY_BANK_ACCOUNT_NAME || null,
-      account_number: env.COMPANY_BANK_ACCOUNT_NUMBER || null,
-      currency: env.COMPANY_BANK_CURRENCY,
-    },
     crypto: {
       usdt_trc20: env.CRYPTO_WALLET_ADDRESS,
       binance_uid: env.BINANCE_UID || null,
       binance_name: env.BINANCE_NAME || null,
     },
-    minimums: { crypto_usd: 30, momo_ghs: GHANA_DEPOSIT_MINIMUM, bank_ngn: 30000 },
+    minimums: { crypto_usd: 30, momo_ghs: GHANA_DEPOSIT_MINIMUM },
     quick_picks: {
       crypto_usd: [30, 50, 100, 200, 500],
       momo_ghs: [GHANA_DEPOSIT_MINIMUM, 300, 500, 1000, 1500, 2000],
-      bank_ngn: [30000, 50000, 100000, 200000, 500000],
     },
   });
-}));
-
-// POST /payments/upload-screenshot
-router.post('/upload-screenshot', authenticate, uploadReceipt, asyncHandler(async (req, res) => {
-  if (!req.file?.size) return sendError(res, 'Upload a non-empty receipt image', 400);
-  const ext = receiptExtensions.get(req.file.mimetype);
-  if (!ext) return sendError(res, 'Only JPG, PNG and WebP images are allowed', 415);
-  const path = `deposit-screenshots/${req.user!.id}/${randomUUID()}.${ext}`;
-
-  const { data, error } = await receiptBucket
-    .upload(path, req.file.buffer, { contentType: req.file.mimetype, upsert: false });
-
-  if (error) {
-    logger.error('Receipt upload failed', { error: error.message });
-    return sendError(res, 'Receipt upload is temporarily unavailable. Please try again.', 503);
-  }
-
-  const { data: { publicUrl } } = receiptBucket.getPublicUrl(data.path);
-  return sendSuccess(res, { url: publicUrl });
 }));
 
 // GET /payments/payout-settings
