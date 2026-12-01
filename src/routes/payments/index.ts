@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { RequestHandler, Router } from 'express';
 import { z } from 'zod';
 import multer from 'multer';
@@ -23,14 +24,28 @@ import {
   setWithdrawalDepositRequirement,
 } from '../../services/withdrawalDepositRequirementService';
 
-const upload = multer({
+const receiptBucket = supabase.storage.from('screenshots');
+const receiptUrlPrefix = receiptBucket.getPublicUrl('deposit-screenshots/').data.publicUrl;
+const receiptExtensions = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+]);
+
+const parseReceiptUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 3 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) cb(null, true);
-    else cb(new Error('Only JPG, PNG and WebP images are allowed'));
-  },
-});
+  limits: { fileSize: 3 * 1024 * 1024, files: 1 },
+}).single('screenshot') as unknown as RequestHandler;
+
+const uploadReceipt: RequestHandler = (req, res, next) => {
+  parseReceiptUpload(req, res, (error?: unknown) => {
+    if (!error) return next();
+    if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+      return sendError(res, 'Receipt must be 3 MB or smaller', 413);
+    }
+    return sendError(res, 'Upload one receipt image', 400);
+  });
+};
 
 const router = Router();
 router.use('/flutterwave', flutterwave);
@@ -442,18 +457,21 @@ router.get('/payment-info', authenticate, asyncHandler(async (_req, res) => {
 }));
 
 // POST /payments/upload-screenshot
-router.post('/upload-screenshot', authenticate, upload.single('screenshot') as unknown as RequestHandler, asyncHandler(async (req, res) => {
-  if (!req.file) return sendError(res, 'No file provided', 400);
-  const ext = req.file.originalname.split('.').pop() ?? 'jpg';
-  const path = `deposit-screenshots/${req.user!.id}/${Date.now()}.${ext}`;
+router.post('/upload-screenshot', authenticate, uploadReceipt, asyncHandler(async (req, res) => {
+  if (!req.file?.size) return sendError(res, 'Upload a non-empty receipt image', 400);
+  const ext = receiptExtensions.get(req.file.mimetype);
+  if (!ext) return sendError(res, 'Only JPG, PNG and WebP images are allowed', 415);
+  const path = `deposit-screenshots/${req.user!.id}/${randomUUID()}.${ext}`;
 
-  const { data, error } = await supabase.storage
-    .from('screenshots')
+  const { data, error } = await receiptBucket
     .upload(path, req.file.buffer, { contentType: req.file.mimetype, upsert: false });
 
-  if (error) return sendError(res, 'Upload failed: ' + error.message, 500);
+  if (error) {
+    logger.error('Receipt upload failed', { error: error.message });
+    return sendError(res, 'Receipt upload is temporarily unavailable. Please try again.', 503);
+  }
 
-  const { data: { publicUrl } } = supabase.storage.from('screenshots').getPublicUrl(data.path);
+  const { data: { publicUrl } } = receiptBucket.getPublicUrl(data.path);
   return sendSuccess(res, { url: publicUrl });
 }));
 
@@ -738,8 +756,18 @@ router.get('/admin/deposits', authenticate, requireAdmin, asyncHandler(async (re
     count = fbCount;
   }
 
-  const rows = (data ?? []).map(({ ghana_checkout_url, ghana_idempotency_key, ...row }) => ({
-    ...row, requires_provider_verification: Boolean(ghana_idempotency_key),
+  const rows = await Promise.all((data ?? []).map(async ({ ghana_checkout_url, ghana_idempotency_key, ...row }) => {
+    const prefix = receiptUrlPrefix + row.user_id + '/';
+    if (typeof row.screenshot_url === 'string' && row.screenshot_url.startsWith(prefix)) {
+      const filename = row.screenshot_url.slice(prefix.length);
+      if (/^[a-f0-9-]+\.(?:jpe?g|png|webp)$/i.test(filename)) {
+        const path = 'deposit-screenshots/' + row.user_id + '/' + filename;
+        const { data: signed, error } = await receiptBucket.createSignedUrl(path, 3600);
+        if (error) logger.warn('Could not sign deposit receipt', { depositId: row.id, error: error.message });
+        row.screenshot_url = signed?.signedUrl ?? null;
+      }
+    }
+    return { ...row, requires_provider_verification: Boolean(ghana_idempotency_key) };
   }));
   return sendPaginated(res, rows, count ?? 0, page, limit);
 }));
