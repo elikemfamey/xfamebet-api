@@ -43,7 +43,8 @@ router.get('/share/:code', async (req, res) => {
 router.use(authenticate);
 
 async function getStakeLimits(userId: string) {
-  const { data: affiliate, error: affiliateError } = await supabase.from('affiliates').select('id').eq('user_id', userId).limit(1).maybeSingle();
+  const { data: affiliate, error: affiliateError } = await supabase.from('affiliates').select('id')
+    .eq('user_id', userId).eq('approval_status', 'approved').limit(1).maybeSingle();
   if (affiliateError) throw affiliateError;
   if (affiliate) {
     const { data: demoWallet, error: demoError } = await supabase.from('affiliate_demo_wallets')
