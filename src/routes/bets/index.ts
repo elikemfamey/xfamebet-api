@@ -31,17 +31,26 @@ router.get('/share/:code', async (req, res) => {
   const code = req.params.code.toUpperCase();
   const { data } = await supabase
     .from('bets')
-    .select('id, share_code, odds, stake, potential_payout, bet_type, placed_at, bet_selections(event_id, event_name, market_type, selection, odds)')
+    .select('id, share_code, odds, stake, potential_payout, bet_type, placed_at, is_demo, bet_selections(event_id, event_name, market_type, selection, odds)')
     .eq('share_code', code)
     .single();
 
   if (!data) return sendError(res, 'Bet code not found', 404);
-  return sendSuccess(res, data);
+  const { is_demo, stake, potential_payout, ...booking } = data;
+  return sendSuccess(res, is_demo ? booking : { ...booking, stake, potential_payout });
 });
 
 router.use(authenticate);
 
 async function getStakeLimits(userId: string) {
+  const { data: affiliate, error: affiliateError } = await supabase.from('affiliates').select('id').eq('user_id', userId).limit(1).maybeSingle();
+  if (affiliateError) throw affiliateError;
+  if (affiliate) {
+    const { data: demoWallet, error: demoError } = await supabase.from('affiliate_demo_wallets')
+      .select('balance').eq('user_id', userId).maybeSingle();
+    if (demoError) throw demoError;
+    return { currency: 'GHS', minimum: MINIMUM_STAKE_GHS, maximum: MAXIMUM_STAKE, demo_balance: Number(demoWallet?.balance ?? 50000) };
+  }
   const wallet = await WalletService.getBalance(userId);
   const currency = wallet.currency;
   if (currency === 'GHS') return { currency, minimum: MINIMUM_STAKE_GHS, maximum: MAXIMUM_STAKE };
@@ -116,8 +125,10 @@ router.post('/place', betLimiter, validateBody(placeBetSchema), async (req, res)
   const { stake, bet_type, use_bonus, selections } = req.body as PlaceBetBody;
   const userId = req.user!.id;
 
+  let funding: Awaited<ReturnType<typeof getStakeLimits>>;
   try {
-    const { currency, minimum } = await getStakeLimits(userId);
+    funding = await getStakeLimits(userId);
+    const { currency, minimum } = funding;
     if (stake < minimum) return sendError(res, `Minimum stake is ${currency} ${minimum.toFixed(2)}`, 400);
   } catch {
     return sendError(res, 'Stake limits are temporarily unavailable', 503);
@@ -129,7 +140,7 @@ router.post('/place', betLimiter, validateBody(placeBetSchema), async (req, res)
 
   if (rgLimit?.self_excluded) return sendError(res, 'Self-exclusion is active', 403);
 
-  if (rgLimit?.amount_limit && rgLimit.current_amount + stake > rgLimit.amount_limit) {
+  if (funding.demo_balance === undefined && rgLimit?.amount_limit && rgLimit.current_amount + stake > rgLimit.amount_limit) {
     return sendError(res, 'Bet limit reached for this period', 400);
   }
 
@@ -179,6 +190,18 @@ router.post('/place', betLimiter, validateBody(placeBetSchema), async (req, res)
     if (oddsMovement > 0.1) {
       return rejectPrice(`Odds have changed for ${sel.event_name}. Please review the new price.`, Number(oddsData.odds_value));
     }
+    if (funding.demo_balance !== undefined) sel.odds = Number(oddsData.odds_value);
+  }
+
+  if (funding.demo_balance !== undefined) {
+    const { data, error } = await supabase.rpc('place_affiliate_demo_bet', {
+      p_user_id: userId, p_stake: stake, p_bet_type: bet_type,
+      p_share_code: generateShareCode(), p_selections: selections,
+    });
+    if (error?.message === 'INSUFFICIENT_DEMO_BALANCE') return sendError(res, 'Insufficient demo balance', 400);
+    if (error?.message === 'INVALID_DEMO_BET') return sendError(res, 'Invalid demo stake or selections', 400);
+    if (error || !data) return sendError(res, 'Could not place demo bet', 503);
+    return sendSuccess(res, data, 201);
   }
 
   // Calculate total odds and payout
@@ -302,6 +325,7 @@ router.get('/recent-wins', async (req, res) => {
     .select('id, payout, share_code')
     .eq('user_id', userId)
     .eq('status', 'won')
+    .eq('is_demo', false)
     .gt('payout', 0)
     .gte('settled_at', since)
     .order('settled_at', { ascending: false })
@@ -365,6 +389,14 @@ router.post('/admin/settle/:id', authenticate, requireAdmin, async (req, res) =>
   if (bet.status !== 'pending') return sendError(res, 'Bet already settled', 400);
 
   const newStatus = result === 'won' ? 'won' : result === 'void' ? 'void' : 'lost';
+  if (bet.is_demo) {
+    const { data: settled, error } = await supabase.from('bets').update({
+      status: newStatus, settled_at: new Date().toISOString(),
+      payout: newStatus === 'won' ? bet.potential_payout : newStatus === 'void' ? bet.stake : 0,
+    }).eq('id', id).eq('status', 'pending').select('id').maybeSingle();
+    if (error || !settled) return sendError(res, 'Could not settle demo bet', 409);
+    return sendSuccess(res, { message: 'Demo bet settled' });
+  }
   await supabase.from('bets').update({ status: newStatus, settled_at: new Date().toISOString() }).eq('id', id);
 
   if (newStatus === 'won') {
@@ -404,6 +436,13 @@ router.post('/admin/void/:id', authenticate, requireAdmin, async (req, res) => {
   const { data: bet } = await supabase.from('bets').select('*').eq('id', id).single();
   if (!bet) return sendError(res, 'Bet not found', 404);
 
+  if (bet.is_demo) {
+    const { data: settled, error } = await supabase.from('bets').update({
+      status: 'void', void_reason: reason, settled_at: new Date().toISOString(), payout: bet.stake,
+    }).eq('id', id).eq('status', 'pending').select('id').maybeSingle();
+    if (error || !settled) return sendError(res, 'Could not void demo bet', 409);
+    return sendSuccess(res, { message: 'Demo bet voided and demo stake refunded' });
+  }
   await supabase.from('bets').update({ status: 'void', void_reason: reason, settled_at: new Date().toISOString() }).eq('id', id);
   await WalletService.credit(bet.user_id, bet.stake, 'refund', undefined, undefined, 'Bet voided - stake refunded');
 

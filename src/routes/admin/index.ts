@@ -375,7 +375,7 @@ router.get('/revenue', async (req, res) => {
   const to = req.query.to as string ?? new Date().toISOString();
 
   const [betsResult, depositsResult, withdrawalsResult, usersResult] = await Promise.all([
-    supabase.from('bets').select('stake, payout, status, user_id').gte('placed_at', from).lte('placed_at', to),
+    supabase.from('bets').select('stake, payout, status, user_id').eq('is_demo', false).gte('placed_at', from).lte('placed_at', to),
     supabase.from('deposit_requests').select('amount, currency, metadata').in('status', ['approved', 'completed']).gte('created_at', from).lte('created_at', to),
     supabase.from('withdrawal_requests').select('amount, currency, account_details').in('status', ['approved', 'completed']).gte('created_at', from).lte('created_at', to),
     supabase.from('users').select('id', { count: 'exact' }).gte('created_at', from).lte('created_at', to),
@@ -557,9 +557,9 @@ router.get('/affiliates/:id', async (req, res) => {
   if (referredUserIds.length > 0) {
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 3600000).toISOString();
     const [betsRes, withdrawalsRes, activeBetsRes] = await Promise.all([
-      supabase.from('bets').select('stake, payout, status').in('user_id', referredUserIds),
+      supabase.from('bets').select('stake, payout, status').eq('is_demo', false).in('user_id', referredUserIds),
       supabase.from('withdrawal_requests').select('amount').eq('status', 'approved').in('user_id', referredUserIds),
-      supabase.from('bets').select('user_id').in('user_id', referredUserIds).gte('placed_at', thirtyDaysAgo),
+      supabase.from('bets').select('user_id').eq('is_demo', false).in('user_id', referredUserIds).gte('placed_at', thirtyDaysAgo),
     ]);
 
     const bets = betsRes.data ?? [];
@@ -635,7 +635,7 @@ router.get('/affiliates/:id/users', async (req, res) => {
 
   const [walletsRes, betsRes, firstDepositsRes, withdrawalsRes] = await Promise.all([
     supabase.from('wallets').select('user_id, balance').in('user_id', filteredIds),
-    supabase.from('bets').select('user_id, stake, placed_at').in('user_id', filteredIds),
+    supabase.from('bets').select('user_id, stake, placed_at').eq('is_demo', false).in('user_id', filteredIds),
     supabase.from('deposit_requests').select('user_id, created_at').eq('status', 'approved').in('user_id', filteredIds).order('created_at', { ascending: true }),
     supabase.from('withdrawal_requests').select('user_id, amount').eq('status', 'approved').in('user_id', filteredIds),
   ]);

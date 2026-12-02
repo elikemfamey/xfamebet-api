@@ -122,7 +122,7 @@ export async function settlePendingBets(): Promise<void> {
   // Only real football events use this provider-backed settlement.
   const { data: pendingBets, error } = await supabase
     .from('bets')
-    .select('id, user_id, stake, potential_payout, share_code, bet_selections(id, event_id, market_type, selection, status)')
+    .select('id, user_id, stake, potential_payout, share_code, is_demo, bet_selections(id, event_id, market_type, selection, status)')
     .eq('status', 'pending');
 
   if (error) { logger.error('[Settlement] Failed to load pending bets', { message: error.message }); return; }
@@ -213,7 +213,7 @@ export async function settlePendingBets(): Promise<void> {
       const { data: settledBet, error: updateError } = await supabase.from('bets')
         .update(updatePayload).eq('id', bet.id).eq('status', 'pending').select('id').maybeSingle();
       if (updateError) throw updateError;
-      if (!settledBet) continue;
+      if (!settledBet || bet.is_demo) continue;
 
       if (outcome === 'won') {
         await WalletService.credit(

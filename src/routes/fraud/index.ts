@@ -60,7 +60,7 @@ router.get('/user/:userId/profile', async (req, res) => {
     supabase.from('risk_scores').select('*').eq('user_id', userId).single(),
     supabase.from('device_fingerprints').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(10),
     supabase.from('fraud_events').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(20),
-    supabase.from('bets').select('stake, status, placed_at').eq('user_id', userId).order('placed_at', { ascending: false }).limit(20),
+    supabase.from('bets').select('stake, status, placed_at').eq('is_demo', false).eq('user_id', userId).order('placed_at', { ascending: false }).limit(20),
     supabase.from('deposit_requests').select('amount, status, payment_provider, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(10),
     supabase.from('affiliate_referrals').select('*').eq('referred_user_id', userId).single(),
   ]);
