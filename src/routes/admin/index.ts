@@ -481,15 +481,25 @@ router.get('/affiliates', async (req, res) => {
   const limit = 20;
   const offset = (page - 1) * limit;
   const status = req.query.status as string;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+  const searchIsId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(search);
+  const userJoin = search && !searchIsId ? 'users!inner' : 'users';
 
   let query = supabase.from('affiliates')
-    .select('*, users(username, email, country)', { count: 'exact' })
+    .select(`*, ${userJoin}(username, email, country)`, { count: 'exact' })
     .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
     .range(offset, offset + limit - 1);
 
   if (status) query = query.eq('approval_status', status);
+  if (searchIsId) {
+    query = query.or(`id.eq.${search},user_id.eq.${search}`);
+  } else if (search) {
+    query = query.ilike('users.username', `%${search.replace(/[%_*\\]/g, '\\$&')}%`);
+  }
 
-  const { data, count } = await query;
+  const { data, count, error } = await query;
+  if (error) return sendError(res, 'Could not load affiliates', 500);
   return sendPaginated(res, data ?? [], count ?? 0, page, limit);
 });
 
