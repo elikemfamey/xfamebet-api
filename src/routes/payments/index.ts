@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { v5 as uuidv5 } from 'uuid';
 import { supabase } from '../../config/supabase';
 import { WalletService } from '../../services/walletService';
 import { NotificationService } from '../../services/notificationService';
@@ -12,6 +13,7 @@ import { AdminLogService } from '../../services/adminLogService';
 import { AffiliateService } from '../../services/affiliateService';
 import { MoolreApiError, MoolreService } from '../../services/moolreService';
 import { logger } from '../../utils/logger';
+import { getIO } from '../../socket';
 import flutterwave, { flutterwaveLiveAvailable, flutterwaveTestAvailable, flutterwaveTestMinimum } from './flutterwave';
 import ghanaDeposits from './ghanaDeposits';
 import { GHANA_DEPOSIT_MINIMUM, ghanaDepositAmount, ghanaDepositKey, prepareGhanaDeposit } from '../../services/ghanaDepositService';
@@ -858,6 +860,52 @@ router.get('/admin/withdrawals', authenticate, requireAdmin, asyncHandler(async 
   }
 
   return sendPaginated(res, data ?? [], count ?? 0, page, limit);
+}));
+
+router.post('/admin/withdrawals/notify', authenticate, requireAdmin, validateBody(z.object({
+  withdrawal_ids: z.array(z.string().uuid()).min(1).max(20),
+  batch_id: z.string().uuid(),
+  template: z.enum(['status_update', 'check_payout_details']),
+})), asyncHandler(async (req, res) => {
+  const { withdrawal_ids, batch_id, template } = req.body as {
+    withdrawal_ids: string[]; batch_id: string; template: 'status_update' | 'check_payout_details';
+  };
+  const ids = [...new Set(withdrawal_ids)];
+  const { data: withdrawals, error } = await supabase.from('withdrawal_requests')
+    .select('id,user_id,status').in('id', ids).in('status', ['pending', 'approved']);
+  if (error) return sendError(res, 'Could not load selected withdrawals', 500);
+  if (!withdrawals?.length) return sendError(res, 'None of the selected withdrawals are awaiting review or payment', 409);
+
+  const rows = withdrawals.map(withdrawal => ({
+    id: uuidv5(`${req.user!.id}:withdrawal-notice:${batch_id}:${withdrawal.id}`, uuidv5.URL),
+    user_id: withdrawal.user_id,
+    type: 'system',
+    title: template === 'status_update' ? 'Withdrawal status update' : 'Check your payout details',
+    message: template === 'check_payout_details'
+      ? 'Please check your saved payout details. If anything needs to be corrected, contact support through your account.'
+      : withdrawal.status === 'approved'
+        ? 'Your withdrawal has been approved and is awaiting payment. You can track it in Transactions.'
+        : 'Your withdrawal is awaiting review. You can track it in Transactions.',
+    data: { withdrawal_id: withdrawal.id, template },
+  }));
+  const { data: sent, error: sendFailure } = await supabase.from('notifications')
+    .upsert(rows, { onConflict: 'id', ignoreDuplicates: true }).select('*');
+  if (sendFailure) return sendError(res, 'Could not send withdrawal notifications', 500);
+
+  if (sent?.length) {
+    try {
+      const io = getIO();
+      for (const notification of sent) io.to(`user:${notification.user_id}`).emit('notification', notification);
+    } catch {}
+    await AdminLogService.log(req.user!.id, 'send_withdrawal_notifications', 'withdrawal_requests', batch_id, {
+      template, withdrawal_ids: sent.map(notification => notification.data.withdrawal_id),
+    });
+  }
+  return sendSuccess(res, {
+    sent: sent?.length ?? 0,
+    already_sent: rows.length - (sent?.length ?? 0),
+    skipped: ids.length - rows.length,
+  });
 }));
 
 // POST /payments/admin/withdrawals/:id/approve
