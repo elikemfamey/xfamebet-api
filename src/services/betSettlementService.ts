@@ -213,7 +213,13 @@ export async function settlePendingBets(): Promise<void> {
       const { data: settledBet, error: updateError } = await supabase.from('bets')
         .update(updatePayload).eq('id', bet.id).eq('status', 'pending').select('id').maybeSingle();
       if (updateError) throw updateError;
-      if (!settledBet || bet.is_demo) continue;
+      if (!settledBet) continue;
+      if (bet.is_demo) {
+        if (outcome === 'won') {
+          broadcastBetWon(bet.user_id, { betId: bet.id, isDemo: true, shareCode: bet.share_code ?? undefined });
+        }
+        continue;
+      }
 
       if (outcome === 'won') {
         await WalletService.credit(

@@ -10,6 +10,7 @@ export async function settleSimulationTicket(
   eventId: string,
   finalScore: string,
   outcomes: { id: string; won: boolean }[],
+  isDemo = false,
 ) {
   try {
     // Coordinate with the existing balance writers that share the wallet lock.
@@ -27,6 +28,11 @@ export async function settleSimulationTicket(
           const { payout, balance, currency } = result.data;
           broadcastWalletUpdate(userId, balance);
           broadcastBetWon(userId, { betId, amount: payout, currency });
+        } else if (isDemo) {
+          const { data: winner, error } = await supabase.from('bets').select('share_code')
+            .eq('id', betId).eq('user_id', userId).eq('status', 'won').eq('is_demo', true).maybeSingle();
+          if (error) throw error;
+          if (winner) broadcastBetWon(userId, { betId, isDemo: true, shareCode: winner.share_code ?? undefined });
         }
         return;
       }

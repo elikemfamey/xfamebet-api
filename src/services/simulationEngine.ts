@@ -805,7 +805,7 @@ export class SimulationEngine {
     const totalCorners = cornerEvents?.length ?? 0;
 
     const { data: pendingBets } = await supabase.from('bets')
-      .select('id, user_id')
+      .select('id, user_id, is_demo')
       .eq('status', 'pending');
 
     if (!pendingBets) return;
@@ -873,7 +873,7 @@ export class SimulationEngine {
         outcomes.push({ id: sel.id, won });
       }
 
-      await settleSimulationTicket(bet.id, bet.user_id, eventId, finalScore, outcomes);
+      await settleSimulationTicket(bet.id, bet.user_id, eventId, finalScore, outcomes, bet.is_demo);
     }
   }
 }

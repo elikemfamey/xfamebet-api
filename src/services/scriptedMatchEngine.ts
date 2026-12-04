@@ -196,7 +196,7 @@ async function settleBets(matchId: string, result: string, scoreA: number, score
   const totalCorners = cornerEvents?.length ?? 0;
 
   const { data: pending } = await supabase.from('bets')
-    .select('id, user_id').eq('status', 'pending');
+    .select('id, user_id, is_demo').eq('status', 'pending');
   if (!pending?.length) return;
 
   for (const bet of pending) {
@@ -259,7 +259,7 @@ async function settleBets(matchId: string, result: string, scoreA: number, score
       outcomes.push({ id: sel.id, won });
     }
 
-    await settleSimulationTicket(bet.id, bet.user_id, eventId, finalScore, outcomes);
+    await settleSimulationTicket(bet.id, bet.user_id, eventId, finalScore, outcomes, bet.is_demo);
   }
 }
 

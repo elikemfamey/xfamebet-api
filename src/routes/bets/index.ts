@@ -323,10 +323,9 @@ router.get('/recent-wins', async (req, res) => {
   const userId = req.user!.id;
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const { data: wins, error } = await supabase.from('bets')
-    .select('id, payout, share_code')
+    .select('id, payout, share_code, is_demo')
     .eq('user_id', userId)
     .eq('status', 'won')
-    .eq('is_demo', false)
     .gt('payout', 0)
     .gte('settled_at', since)
     .order('settled_at', { ascending: false })
@@ -336,16 +335,18 @@ router.get('/recent-wins', async (req, res) => {
   if (error) return sendError(res, 'Could not load recent wins', 500);
   if (!wins.length) return sendSuccess(res, []);
 
-  const { data: wallet, error: walletError } = await supabase.from('wallets')
-    .select('currency').eq('user_id', userId).single();
-  if (walletError || !wallet?.currency) return sendError(res, 'Could not load win currency', 500);
+  let currency: string | undefined;
+  if (wins.some(bet => !bet.is_demo)) {
+    const { data: wallet, error: walletError } = await supabase.from('wallets')
+      .select('currency').eq('user_id', userId).single();
+    if (walletError || !wallet?.currency) return sendError(res, 'Could not load win currency', 500);
+    currency = wallet.currency;
+  }
 
-  return sendSuccess(res, wins.reverse().map(bet => ({
-    betId: bet.id,
-    amount: Number(bet.payout),
-    currency: wallet.currency,
-    shareCode: bet.share_code ?? undefined,
-  })));
+  return sendSuccess(res, wins.reverse().map(bet => {
+    const booking = { betId: bet.id, shareCode: bet.share_code ?? undefined };
+    return bet.is_demo ? { ...booking, isDemo: true } : { ...booking, amount: Number(bet.payout), currency };
+  }));
 });
 
 // GET /bets/:id
@@ -396,6 +397,9 @@ router.post('/admin/settle/:id', authenticate, requireAdmin, async (req, res) =>
       payout: newStatus === 'won' ? bet.potential_payout : newStatus === 'void' ? bet.stake : 0,
     }).eq('id', id).eq('status', 'pending').select('id').maybeSingle();
     if (error || !settled) return sendError(res, 'Could not settle demo bet', 409);
+    if (newStatus === 'won') {
+      broadcastBetWon(bet.user_id, { betId: id, isDemo: true, shareCode: bet.share_code ?? undefined });
+    }
     return sendSuccess(res, { message: 'Demo bet settled' });
   }
   await supabase.from('bets').update({ status: newStatus, settled_at: new Date().toISOString() }).eq('id', id);
