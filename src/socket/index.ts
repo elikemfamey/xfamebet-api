@@ -122,7 +122,7 @@ export function broadcastAdminAlert(message: string, data?: unknown) {
 
 export function broadcastBetWon(userId: string, payload:
   | { betId: string; amount: number; currency: string; shareCode?: string; isDemo?: false }
-  | { betId: string; shareCode?: string; isDemo: true },
+  | { betId: string; amount: number; currency: 'GHS'; shareCode?: string; isDemo: true },
 ) {
   if (!io) return;
   io.to(`user:${userId}`).emit('bet:won', payload);

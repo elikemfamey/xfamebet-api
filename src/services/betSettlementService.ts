@@ -216,7 +216,9 @@ export async function settlePendingBets(): Promise<void> {
       if (!settledBet) continue;
       if (bet.is_demo) {
         if (outcome === 'won') {
-          broadcastBetWon(bet.user_id, { betId: bet.id, isDemo: true, shareCode: bet.share_code ?? undefined });
+          broadcastBetWon(bet.user_id, {
+            betId: bet.id, isDemo: true, amount: Number(bet.potential_payout), currency: 'GHS', shareCode: bet.share_code ?? undefined,
+          });
         }
         continue;
       }

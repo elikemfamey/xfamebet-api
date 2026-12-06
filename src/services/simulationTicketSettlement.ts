@@ -29,10 +29,12 @@ export async function settleSimulationTicket(
           broadcastWalletUpdate(userId, balance);
           broadcastBetWon(userId, { betId, amount: payout, currency });
         } else if (isDemo) {
-          const { data: winner, error } = await supabase.from('bets').select('share_code')
+          const { data: winner, error } = await supabase.from('bets').select('share_code,payout')
             .eq('id', betId).eq('user_id', userId).eq('status', 'won').eq('is_demo', true).maybeSingle();
           if (error) throw error;
-          if (winner) broadcastBetWon(userId, { betId, isDemo: true, shareCode: winner.share_code ?? undefined });
+          if (winner) broadcastBetWon(userId, {
+            betId, isDemo: true, amount: Number(winner.payout), currency: 'GHS', shareCode: winner.share_code ?? undefined,
+          });
         }
         return;
       }

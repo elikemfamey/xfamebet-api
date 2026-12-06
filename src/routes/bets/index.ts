@@ -345,7 +345,7 @@ router.get('/recent-wins', async (req, res) => {
 
   return sendSuccess(res, wins.reverse().map(bet => {
     const booking = { betId: bet.id, shareCode: bet.share_code ?? undefined };
-    return bet.is_demo ? { ...booking, isDemo: true } : { ...booking, amount: Number(bet.payout), currency };
+    return { ...booking, amount: Number(bet.payout), currency: bet.is_demo ? 'GHS' : currency, isDemo: Boolean(bet.is_demo) };
   }));
 });
 
@@ -398,7 +398,9 @@ router.post('/admin/settle/:id', authenticate, requireAdmin, async (req, res) =>
     }).eq('id', id).eq('status', 'pending').select('id').maybeSingle();
     if (error || !settled) return sendError(res, 'Could not settle demo bet', 409);
     if (newStatus === 'won') {
-      broadcastBetWon(bet.user_id, { betId: id, isDemo: true, shareCode: bet.share_code ?? undefined });
+      broadcastBetWon(bet.user_id, {
+        betId: id, isDemo: true, amount: Number(bet.potential_payout), currency: 'GHS', shareCode: bet.share_code ?? undefined,
+      });
     }
     return sendSuccess(res, { message: 'Demo bet settled' });
   }
