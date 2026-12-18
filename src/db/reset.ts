@@ -24,6 +24,10 @@ const TABLES_TO_TRUNCATE = [
   'currency_exchange_rate_history',
 ] as const;
 
+const RETAINED_USER_EMAILS = [
+  'admin@xfamebet.com', 'fraud@xfamebet.com', 'user@xfamebet.com', 'nigeria.test@xfamebet.com',
+] as const;
+
 function requireSuccess(label: string, error: unknown) {
   if (error) throw new Error(`${label} failed: ${JSON.stringify(error)}`);
 }
@@ -55,6 +59,31 @@ async function reset() {
   console.log('Clearing player and operational data while preserving users, schema, and reference/configuration data.');
   for (const table of TABLES_TO_TRUNCATE) await clearTable(table);
 
+  const { data: retainedUsers, error: retainedUsersError } = await supabase.from('users')
+    .select('id').in('email', [...RETAINED_USER_EMAILS]);
+  requireSuccess('Find retained test users', retainedUsersError);
+  const retainedUserIds = (retainedUsers ?? []).map(user => user.id);
+  if (retainedUserIds.length) {
+    const { error: walletsDeleteError } = await supabase.from('wallets')
+      .delete().not('user_id', 'in', `(${retainedUserIds.map(id => `"${id}"`).join(',')})`);
+    requireSuccess('Delete wallets for non-test users', walletsDeleteError);
+  }
+  requireSuccess('Delete wallets for non-test users', walletsDeleteError);
+
+  const { error: usersError } = await supabase.from('users')
+    .delete().not('email', 'in', `(${RETAINED_USER_EMAILS.map(email => `"${email}"`).join(',')})`);
+  requireSuccess('Delete non-test users', usersError);
+
+  const retainedAccounts = [
+    { username: 'superadmin', email: 'admin@xfamebet.com', phone: '+233200000001', country: 'GH', referral_code: 'ADMIN001', role: 'super_admin', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('Admin@123456') },
+    { username: 'fraud_analyst1', email: 'fraud@xfamebet.com', phone: '+233200000002', country: 'GH', referral_code: 'FRAUD001', role: 'fraud_analyst', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('Analyst@123456') },
+    { username: 'testuser1', email: 'user@xfamebet.com', phone: '+233200000003', country: 'GH', referral_code: 'USER001', role: 'user', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('User@123456') },
+  ];
+  const nigeriaEmail = process.env.RESET_NIGERIA_TEST_EMAIL;
+  if (nigeriaEmail) retainedAccounts.push({ username: 'ng_test_user', email: nigeriaEmail, phone: '+2348012345678', country: 'NG', referral_code: 'NGTEST01', role: 'user', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('Nigeria@123456') });
+  const { error: retainedSeedError } = await supabase.from('users').upsert(retainedAccounts, { onConflict: 'email' });
+  requireSuccess('Restore retained admin and test accounts', retainedSeedError);
+
   const { error: walletsError } = await supabase.from('wallets').update({
     balance: 0, bonus_balance: 0, cashback_balance: 0, currency: 'USD', currency_locked: false,
   }).not('id', 'is', null);
@@ -65,14 +94,9 @@ async function reset() {
     requireSuccess('Reset affiliate demo wallet balances', demoWalletsError);
   }
 
-  const nigeriaEmail = process.env.RESET_NIGERIA_TEST_EMAIL;
   if (nigeriaEmail) {
-    const password_hash = await hashPassword('Nigeria@123456');
-    const { data: nigeriaUser, error: nigeriaError } = await supabase.from('users').upsert({
-      username: 'ng_test_user', email: nigeriaEmail, phone: '+2348012345678',
-      country: 'NG', referral_code: 'NGTEST01', role: 'user', kyc_status: 'approved',
-      account_status: 'active', email_verified: true, phone_verified: true, password_hash,
-    }, { onConflict: 'email' }).select('id, email, country').single();
+    const { data: nigeriaUser, error: nigeriaError } = await supabase.from('users')
+      .select('id,email,country').eq('email', nigeriaEmail).single();
     requireSuccess('Create Nigerian test account', nigeriaError);
     console.log('Nigerian test account:', nigeriaUser);
 
