@@ -68,8 +68,6 @@ async function reset() {
       .delete().not('user_id', 'in', `(${retainedUserIds.map(id => `"${id}"`).join(',')})`);
     requireSuccess('Delete wallets for non-test users', walletsDeleteError);
   }
-  requireSuccess('Delete wallets for non-test users', walletsDeleteError);
-
   const { error: usersError } = await supabase.from('users')
     .delete().not('email', 'in', `(${RETAINED_USER_EMAILS.map(email => `"${email}"`).join(',')})`);
   requireSuccess('Delete non-test users', usersError);
