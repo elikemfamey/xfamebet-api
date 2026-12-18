@@ -14,7 +14,7 @@ const TABLES_TO_CLEAR = [
   'notifications', 'fraud_events', 'fraud_cases', 'responsible_gambling_limits',
   'admin_logs', 'creator_profiles', 'prediction_communities', 'support_message_attachments',
   'support_messages', 'support_tickets', 'sessions', 'device_fingerprints',
-  'kyc_documents', 'bets', 'risk_scores', 'provider_odds_snapshots',
+  'kyc_documents', 'bets', 'risk_scores', 'provider_odds_snapshots', 'promo_codes',
   'live_fixture_mappings', 'upcoming_football_fixture_mappings',
 ] as const;
 
@@ -59,8 +59,11 @@ async function reset() {
   console.log('Clearing player and operational data while preserving users, schema, and reference/configuration data.');
   for (const table of TABLES_TO_TRUNCATE) await clearTable(table);
 
+  const retainedEmails = process.env.RESET_NIGERIA_TEST_EMAIL
+    ? [...RETAINED_USER_EMAILS, process.env.RESET_NIGERIA_TEST_EMAIL]
+    : RETAINED_USER_EMAILS.filter(email => email !== 'nigeria.test@xfamebet.com');
   const { data: retainedUsers, error: retainedUsersError } = await supabase.from('users')
-    .select('id').in('email', [...RETAINED_USER_EMAILS]);
+    .select('id').in('email', retainedEmails);
   requireSuccess('Find retained test users', retainedUsersError);
   const retainedUserIds = (retainedUsers ?? []).map(user => user.id);
   if (retainedUserIds.length) {
@@ -69,7 +72,7 @@ async function reset() {
     requireSuccess('Delete wallets for non-test users', walletsDeleteError);
   }
   const { error: usersError } = await supabase.from('users')
-    .delete().not('email', 'in', `(${RETAINED_USER_EMAILS.map(email => `"${email}"`).join(',')})`);
+    .delete().not('email', 'in', `(${retainedEmails.map(email => `"${email}"`).join(',')})`);
   requireSuccess('Delete non-test users', usersError);
 
   const retainedAccounts = [
