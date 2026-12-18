@@ -15,6 +15,7 @@ const TABLES_TO_CLEAR = [
   'admin_logs', 'creator_profiles', 'prediction_communities', 'support_message_attachments',
   'support_messages', 'support_tickets', 'sessions', 'device_fingerprints',
   'kyc_documents', 'bets', 'risk_scores', 'provider_odds_snapshots', 'promo_codes',
+  'affiliates',
   'live_fixture_mappings', 'upcoming_football_fixture_mappings',
 ] as const;
 
@@ -25,7 +26,7 @@ const TABLES_TO_TRUNCATE = [
 ] as const;
 
 const RETAINED_USER_EMAILS = [
-  'admin@xfamebet.com', 'fraud@xfamebet.com', 'user@xfamebet.com', 'nigeria.test@xfamebet.com',
+  'admin@xfamebet.com', 'user@xfamebet.com',
 ] as const;
 
 function requireSuccess(label: string, error: unknown) {
@@ -61,7 +62,7 @@ async function reset() {
 
   const retainedEmails = process.env.RESET_NIGERIA_TEST_EMAIL
     ? [...RETAINED_USER_EMAILS, process.env.RESET_NIGERIA_TEST_EMAIL]
-    : RETAINED_USER_EMAILS.filter(email => email !== 'nigeria.test@xfamebet.com');
+    : [...RETAINED_USER_EMAILS];
   const { data: retainedUsers, error: retainedUsersError } = await supabase.from('users')
     .select('id').in('email', retainedEmails);
   requireSuccess('Find retained test users', retainedUsersError);
