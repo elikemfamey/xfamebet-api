@@ -412,6 +412,58 @@ router.patch('/admin/:id/edit', authenticate, requireAdmin, validateBody(editSch
   return sendSuccess(res, data);
 });
 
+const batchRescheduleSchema = z.object({
+  fixtures: z.array(z.object({
+    id: z.string().uuid(),
+    scheduled_at: z.string().datetime(),
+  })).min(1).max(100),
+}).superRefine(({ fixtures }, ctx) => {
+  const ids = new Set<string>();
+  fixtures.forEach((fixture, index) => {
+    if (ids.has(fixture.id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['fixtures', index, 'id'], message: 'Duplicate match id' });
+    ids.add(fixture.id);
+    if (Date.parse(fixture.scheduled_at) <= Date.now()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['fixtures', index, 'scheduled_at'], message: 'Choose a start time in the future' });
+    }
+  });
+});
+
+// Reschedule scheduled matches in bounded batches. Shared feed caches are
+// invalidated once per batch instead of once for every match.
+router.patch('/admin/reschedule-batch', authenticate, requireAdmin, validateBody(batchRescheduleSchema), async (req, res) => {
+  const updated: { id: string; scheduled_at: string; eventId: string; sport: string }[] = [];
+  const failed: { id: string; reason: string }[] = [];
+  const fixtures = req.body.fixtures as { id: string; scheduled_at: string }[];
+  for (let offset = 0; offset < fixtures.length; offset += 10) {
+    const batch = fixtures.slice(offset, offset + 10);
+    const results = await Promise.all(batch.map(async fixture => {
+      const { data, error } = await supabase.from('simulated_matches')
+        .update({ scheduled_at: fixture.scheduled_at })
+        .eq('id', fixture.id).eq('status', 'scheduled').is('started_at', null)
+        .select('id, scheduled_at, sport').maybeSingle();
+      if (error) return { ok: false as const, id: fixture.id, reason: error.message };
+      if (!data) return { ok: false as const, id: fixture.id, reason: 'Match is no longer scheduled' };
+      const eventId = `sim:${data.id}`;
+      const { error: oddsError } = await supabase.from('odds_feed')
+        .update({ starts_at: data.scheduled_at }).eq('event_id', eventId).eq('source', 'simulation');
+      if (oddsError) return { ok: false as const, id: fixture.id, reason: `Kickoff saved but odds update failed: ${oddsError.message}` };
+      return { ok: true as const, id: data.id, scheduled_at: data.scheduled_at, eventId, sport: data.sport };
+    }));
+    for (const result of results) {
+      if (result.ok) updated.push(result);
+      else failed.push({ id: result.id, reason: result.reason });
+    }
+  }
+  if (updated.length) {
+    const eventKeys = updated.map(match => REDIS_KEYS.LIVE_ODDS(match.eventId));
+    await Promise.all([
+      redis.del(REDIS_KEYS.ALL_ODDS, ...eventKeys),
+      bustLiveFeedCache(updated[0].sport),
+    ]);
+  }
+  return sendSuccess(res, { updated: updated.map(({ id, scheduled_at }) => ({ id, scheduled_at })), failed }, failed.length ? 207 : 200);
+});
+
 // ── Admin: start ──────────────────────────────────────────────────────────────
 
 router.post('/admin/:id/start', authenticate, requireAdmin, async (req, res) => {
