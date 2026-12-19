@@ -130,6 +130,8 @@ const scriptStatsSchema = z.object({
   final_possession_home: z.number().min(20).max(80).optional(),
   final_shots_home:      z.number().int().min(0).max(40).optional(),
   final_shots_away:      z.number().int().min(0).max(40).optional(),
+  final_shots_on_target_home: z.number().int().min(0).max(40).optional(),
+  final_shots_on_target_away: z.number().int().min(0).max(40).optional(),
   final_fouls_home:      z.number().int().min(0).max(30).optional(),
   final_fouls_away:      z.number().int().min(0).max(30).optional(),
   final_corners_home:    z.number().int().min(0).max(20).optional(),
@@ -145,7 +147,7 @@ const createSchema = z.object({
 
   // Match metadata
   sport:            z.string().default('football'),
-  competition:      z.string().default('PrimeWin League'),
+  competition:      z.string().default('Regional Football League'),
   venue:            z.string().optional(),
   country_code:     z.string().length(2).transform(v => v.toUpperCase()),
   duration_minutes: z.number().min(1).max(90).default(90),
