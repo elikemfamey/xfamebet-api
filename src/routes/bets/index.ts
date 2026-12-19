@@ -16,7 +16,7 @@ import { getCachedLiveScores } from '../../services/liveScoreService';
 import { resolveCanonicalEventId } from '../../services/liveFixtureIdentityService';
 
 const router = Router();
-const MINIMUM_STAKE_GHS = 200;
+const MINIMUM_STAKE_GHS = 300;
 const MAXIMUM_STAKE = 100000;
 
 // Generates an 8-char booking code avoiding visually ambiguous chars
