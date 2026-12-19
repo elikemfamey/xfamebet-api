@@ -72,9 +72,16 @@ async function reset() {
       .delete().not('user_id', 'in', `(${retainedUserIds.map(id => `"${id}"`).join(',')})`);
     requireSuccess('Delete wallets for non-test users', walletsDeleteError);
   }
-  const { error: usersError } = await supabase.from('users')
-    .delete().not('email', 'in', `(${retainedEmails.map(email => `"${email}"`).join(',')})`);
-  requireSuccess('Delete non-test users', usersError);
+  const { data: usersToDelete, error: usersQueryError } = await supabase.from('users')
+    .select('id').not('email', 'in', `(${retainedEmails.join(',')})`);
+  requireSuccess('Find non-test users', usersQueryError);
+  const userIdsToDelete = (usersToDelete ?? []).map(user => user.id);
+  for (let offset = 0; offset < userIdsToDelete.length; offset += 500) {
+    const userIdBatch = userIdsToDelete.slice(offset, offset + 500);
+    const { error: usersDeleteError } = await supabase.from('users').delete().in('id', userIdBatch);
+    requireSuccess('Delete non-test users', usersDeleteError);
+    console.log(`Deleted ${userIdBatch.length} non-test users`);
+  }
 
   const retainedAccounts = [
     { username: 'superadmin', email: 'admin@xfamebet.com', phone: '+233200000001', country: 'GH', referral_code: 'ADMIN001', role: 'super_admin', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('Admin@123456') },
