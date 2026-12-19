@@ -67,22 +67,19 @@ async function reset() {
     .select('id').in('email', retainedEmails);
   requireSuccess('Find retained test users', retainedUsersError);
   const retainedUserIds = (retainedUsers ?? []).map(user => user.id);
-  if (retainedUserIds.length) {
-    const { error: walletsDeleteError } = await supabase.from('wallets')
-      .delete().not('user_id', 'in', `(${retainedUserIds.map(id => `"${id}"`).join(',')})`);
-    requireSuccess('Delete wallets for non-test users', walletsDeleteError);
-  }
   const { data: usersToDelete, error: usersQueryError } = await supabase.from('users')
-    .select('id').not('email', 'in', `(${retainedEmails.join(',')})`);
+    .select('id').not('email', 'in', `(${retainedEmails.map(email => `"${email}"`).join(',')})`);
   requireSuccess('Find non-test users', usersQueryError);
-  const userIdsToDelete = (usersToDelete ?? []).map(user => user.id);
+  const userIdsToDelete = (usersToDelete ?? []).map(user => user.id)
+    .filter(id => !retainedUserIds.includes(id));
   for (let offset = 0; offset < userIdsToDelete.length; offset += 500) {
     const userIdBatch = userIdsToDelete.slice(offset, offset + 500);
+    const { error: walletsDeleteError } = await supabase.from('wallets').delete().in('user_id', userIdBatch);
+    requireSuccess('Delete wallets for non-test users', walletsDeleteError);
     const { error: usersDeleteError } = await supabase.from('users').delete().in('id', userIdBatch);
     requireSuccess('Delete non-test users', usersDeleteError);
     console.log(`Deleted ${userIdBatch.length} non-test users`);
   }
-
   const retainedAccounts = [
     { username: 'superadmin', email: 'admin@xfamebet.com', phone: '+233200000001', country: 'GH', referral_code: 'ADMIN001', role: 'super_admin', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('Admin@123456') },
     { username: 'testuser1', email: 'user@xfamebet.com', phone: '+233200000003', country: 'GH', referral_code: 'USER001', role: 'user', kyc_status: 'approved', account_status: 'active', email_verified: true, phone_verified: true, password_hash: await hashPassword('User@123456') },
