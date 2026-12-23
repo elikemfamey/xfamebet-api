@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { redis, REDIS_KEYS } from '../../config/redis';
 import { supabase } from '../../config/supabase';
 import { env } from '../../config/env';
-import { authenticate } from '../../middleware/auth';
+import { authenticate, requireAdmin } from '../../middleware/auth';
 import { paymentLimiter } from '../../middleware/rateLimiter';
 import { validateBody } from '../../middleware/validate';
 import { asyncHandler, sendError, sendSuccess } from '../../utils/response';
@@ -56,6 +56,7 @@ const verifyInput = z.object({
   reference: z.string().uuid(),
   transaction_id: z.string().regex(/^[1-9]\d{0,17}$/),
 });
+const adminVerifyInput = z.object({ transaction_id: z.string().regex(/^[1-9]\d{0,17}$/) });
 
 class CheckoutConfigError extends Error {
   constructor(readonly reason: 'invalid_return_origin' | 'invalid_hosted_link') {
@@ -196,6 +197,49 @@ flutterwave.post('/verify', authenticate, paymentLimiter, validateBody(verifyInp
   }
 }));
 
+// Flutterwave checkout attempts are stored separately from deposit_requests until
+// the provider confirms them. Keep them visible to admins and only reconcile by
+// verifying Flutterwave's own transaction ID against the intent reference.
+flutterwave.get('/admin/intents', authenticate, requireAdmin, asyncHandler(async (_req, res) => {
+  const { data, error } = await supabase.from('flutterwave_deposit_intents')
+    .select('reference, user_id, amount, transaction_id, created_at, completed_at')
+    .is('completed_at', null)
+    .order('created_at', { ascending: false })
+    .limit(100);
+  if (error) {
+    logger.error('Could not load pending Flutterwave intents', { databaseCode: error.code, databaseMessage: error.message });
+    return sendError(res, 'Could not load pending Flutterwave deposits', 503);
+  }
+  const intents = data ?? [];
+  const userIds = [...new Set(intents.map(intent => intent.user_id))];
+  const { data: users, error: usersError } = userIds.length
+    ? await supabase.from('users').select('id, username, email, phone').in('id', userIds)
+    : { data: [], error: null };
+  if (usersError) logger.warn('Could not enrich pending Flutterwave intents with user names', { databaseCode: usersError.code });
+  const byUser = new Map((users ?? []).map(user => [user.id, user]));
+  return sendSuccess(res, intents.map(intent => ({ ...intent, users: byUser.get(intent.user_id) ?? null })));
+}));
+
+flutterwave.post('/admin/intents/:reference/verify', authenticate, requireAdmin, validateBody(adminVerifyInput), asyncHandler(async (req, res) => {
+  const key = liveKey();
+  if (!key) return sendError(res, 'Flutterwave verification is unavailable', 503);
+  const reference = z.string().uuid().safeParse(req.params.reference);
+  if (!reference.success) return sendError(res, 'Invalid Flutterwave deposit reference', 400);
+  const { transaction_id } = req.body as z.infer<typeof adminVerifyInput>;
+  try {
+    const status = await settlePayment(key, reference.data, transaction_id);
+    if (status === 'missing') return sendError(res, 'Flutterwave deposit reference was not found', 404);
+    if (status === 'mismatch') return sendError(res, 'Flutterwave transaction details do not match this deposit', 422);
+    return sendSuccess(res, { status });
+  } catch (error) {
+    logger.error('Admin Flutterwave intent verification failed', {
+      reference: reference.data, transactionId: transaction_id,
+      adminId: req.user!.id, message: error instanceof Error ? error.message : 'unknown',
+    });
+    return sendError(res, 'Could not verify this Flutterwave deposit. Try again shortly.', 503);
+  }
+}));
+
 flutterwave.post('/webhook', asyncHandler(async (req, res) => {
   const key = liveKey();
   const secret = process.env.FLUTTERWAVE_WEBHOOK_HASH?.trim();
@@ -207,7 +251,14 @@ flutterwave.post('/webhook', asyncHandler(async (req, res) => {
   const input = verifyInput.safeParse({
     reference: req.body.data.tx_ref, transaction_id: String(req.body.data.id),
   });
-  if (!input.success) return res.sendStatus(200);
+  if (!input.success) {
+    logger.warn('Flutterwave successful webhook has invalid transaction fields', {
+      hasReference: typeof req.body?.data?.tx_ref === 'string',
+      transactionIdDigits: typeof req.body?.data?.id === 'number' || typeof req.body?.data?.id === 'string'
+        ? String(req.body.data.id).length : 0,
+    });
+    return res.sendStatus(200);
+  }
   try {
     const status = await settlePayment(key, input.data.reference, input.data.transaction_id);
     return res.sendStatus(status === 'pending' ? 503 : 200);
